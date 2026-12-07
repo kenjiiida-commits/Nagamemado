@@ -15,6 +15,7 @@ License: MIT
 import os
 import re
 import math
+import time
 import hashlib
 import threading
 import urllib.parse
@@ -63,7 +64,7 @@ except Exception:  # Pillow が無くても動くようにする
 
 APP_NAME = "ながめ窓"
 APP_ID = "nagamemado"
-VERSION = "0.6.0"
+VERSION = "0.6.1"
 
 PATH_ROLE = Qt.UserRole + 1
 SIZE_ROLE = Qt.UserRole + 2
@@ -1916,6 +1917,10 @@ class GpsScanTask(QRunnable):
 # ----------------------------------------------------------------------
 TILE = 256
 MIN_Z, MAX_Z = 3, 18
+TILE_BASE = os.environ.get("NAGAMEMADO_TILE_BASE", "https://cyberjapandata.gsi.go.jp/xyz")
+TILE_MAX_INFLIGHT = 8          # 同時に頼む地図の枚数
+TILE_TIMEOUT_MS = 15000        # これ以上返事が無ければやり直す
+TILE_MAX_TRIES = 5
 TILE_SOURCES = [   # 表示名, 地理院タイルの名前, 拡張子
     ("標準地図", "std", "png"),
     ("淡色地図", "pale", "png"),
@@ -1955,6 +1960,11 @@ class MapView(QWidget):
 
         self.tiles = OrderedDict()
         self.tile_pending = {}
+        self.tile_fail = {}        # key -> (失敗した回数, 次にやり直す時刻)
+        self._wanted = []          # この描画で欲しかった地図
+        self._aborted = set()      # こちらから取りやめたもの
+        self.last_error = ""
+        self._retry_timer = QTimer(self, singleShot=True, timeout=self.update)
         self.nam = QNetworkAccessManager(self)
         cache = QNetworkDiskCache(self)
         cdir = QStandardPaths.writableLocation(QStandardPaths.CacheLocation)
@@ -2040,8 +2050,13 @@ class MapView(QWidget):
         self.update()
 
     def reload_tiles(self):
+        for key, reply in list(self.tile_pending.items()):
+            self._aborted.add(key)
+            reply.abort()
         self.tiles.clear()
+        self.tile_fail.clear()
         self.net_error = False
+        self.last_error = ""
         self.update()
 
     # --- 位置と拡大率 ---
@@ -2094,41 +2109,90 @@ class MapView(QWidget):
 
     # --- 地図タイル ---
     def _tile(self, z, x, y):
+        """その地図があれば返す。無ければ「欲しいもの」に入れておき、描き終わってから頼む"""
         key = (self.source[1], z, x, y)
         pm = self.tiles.get(key)
         if pm is not None:
             self.tiles.move_to_end(key)
             return pm
+        f = self.tile_fail.get(key)
+        if f is not None and time.monotonic() < f[1]:
+            return None           # 少し待ってからやり直す
         if key not in self.tile_pending:
-            name, ext = self.source[1], self.source[2]
-            url = f"https://cyberjapandata.gsi.go.jp/xyz/{name}/{z}/{x}/{y}.{ext}"
-            req = QNetworkRequest(QUrl(url))
+            self._wanted.append(key)
+        return None
+
+    def _request_tiles(self):
+        """欲しい地図を、同時に頼みすぎないように少しずつ頼む"""
+        for key in self._wanted:
+            if len(self.tile_pending) >= TILE_MAX_INFLIGHT:
+                break
+            if key in self.tile_pending:
+                continue
+            name, z, x, y = key
+            ext = next((e for _t, n, e in TILE_SOURCES if n == name), "png")
+            req = QNetworkRequest(QUrl(f"{TILE_BASE}/{name}/{z}/{x}/{y}.{ext}"))
             req.setRawHeader(b"User-Agent", f"Nagamemado/{VERSION}".encode())
             req.setAttribute(QNetworkRequest.CacheLoadControlAttribute, QNetworkRequest.PreferCache)
+            req.setAttribute(QNetworkRequest.Http2AllowedAttribute, False)
+            req.setTransferTimeout(TILE_TIMEOUT_MS)
             reply = self.nam.get(req)
             self.tile_pending[key] = reply
             reply.finished.connect(lambda k=key, r=reply: self._tile_done(k, r))
-        return None
+        self._wanted = []
+        self._schedule_retry()
+
+    def _schedule_retry(self):
+        """やり直し待ちの地図があれば、いちばん早い時刻に描き直す"""
+        if not self.tile_fail:
+            self._retry_timer.stop()
+            return
+        soon = min(t for _n, t in self.tile_fail.values()) - time.monotonic()
+        self._retry_timer.start(max(50, int(soon * 1000) + 50))
 
     def _tile_done(self, key, reply):
         self.tile_pending.pop(key, None)
         err = reply.error()
-        if err == QNetworkReply.NoError:
+        status = reply.attribute(QNetworkRequest.HttpStatusCodeAttribute)
+        if key in self._aborted:                       # こちらから取りやめた
+            self._aborted.discard(key)
+        elif err == QNetworkReply.NoError:
             pm = QPixmap()
             if pm.loadFromData(reply.readAll()):
                 self.tiles[key] = pm
-                self.net_error = False
+                self.tile_fail.pop(key, None)
+                if not self.tile_fail:
+                    self.net_error = False
+                    self.last_error = ""
             else:
-                self.tiles[key] = QPixmap()
-        elif err == QNetworkReply.ContentNotFoundError:
-            self.tiles[key] = QPixmap()     # その場所の地図は無い
-        elif err != QNetworkReply.OperationCanceledError:
-            self.tiles[key] = QPixmap()
-            self.net_error = True
+                self._tile_failed(key, "地図の画像が壊れていました")
+        elif err == QNetworkReply.ContentNotFoundError or status == 404:
+            self.tiles[key] = QPixmap()     # その場所の地図は無い（海の上など）
+            self.tile_fail.pop(key, None)
+        else:                               # 混んでいる・止まった・つながらない → あとでやり直す
+            why = reply.errorString()
+            if err == QNetworkReply.OperationCanceledError:
+                why = "返事が来ないので取りやめました"
+            elif status:
+                why = f"HTTP {status} {why}"
+            self._tile_failed(key, why)
         while len(self.tiles) > 600:
             self.tiles.popitem(last=False)
         reply.deleteLater()
         self.update()
+
+    def _tile_failed(self, key, why):
+        n = self.tile_fail.get(key, (0, 0))[0] + 1
+        if n >= TILE_MAX_TRIES:
+            self.tiles[key] = QPixmap()      # 何度やってもだめなものはあきらめる
+            self.tile_fail.pop(key, None)
+        else:
+            delay = min(60, 2 * 2 ** (n - 1))   # 2秒・4秒・8秒…と間をあける
+            self.tile_fail[key] = (n, time.monotonic() + delay)
+        self.net_error = True
+        self.last_error = why
+        self._schedule_retry()
+        print(f"[ながめ窓] 地図 {key} を読み込めませんでした（{n}回目）：{why}", file=sys.stderr)
 
     def _fallback(self, z, x, y):
         """まだ届いていないタイルの代わりに、粗い地図を拡大して使う"""
@@ -2180,6 +2244,7 @@ class MapView(QWidget):
         n = 2 ** self.z
         left, top = self.cx - w / 2, self.cy - h / 2
         visible = set()
+        self._wanted = []
         for ty in range(math.floor(top / TILE), math.floor((top + h) / TILE) + 1):
             if ty < 0 or ty >= n:
                 continue
@@ -2197,7 +2262,13 @@ class MapView(QWidget):
         # 見えなくなったタイルの読み込みはやめる
         for key, reply in list(self.tile_pending.items()):
             if key not in visible:
+                self._aborted.add(key)
                 reply.abort()
+        # 画面の真ん中に近い地図から頼む
+        cx, cy = w / 2, h / 2
+        self._wanted.sort(key=lambda k: abs(k[2] * TILE - left + TILE / 2 - cx)
+                          + abs(k[3] * TILE - top + TILE / 2 - cy))
+        QTimer.singleShot(0, self._request_tiles)
 
         if self.show_route:
             self._draw_route(p, left, top)
@@ -2393,7 +2464,10 @@ class MapView(QWidget):
 
         msg = self.message
         if self.net_error:
-            msg = "地図を読み込めません。インターネット接続を確認してください。"
+            waiting = len(self.tile_fail)
+            msg = (f"地図の一部を読み込めませんでした（{self.last_error}）。"
+                   + (f"自動でやり直しています… 残り {waiting} 枚" if waiting else
+                      "「読み直す」でもう一度試せます"))
         if msg:
             f.setPointSizeF(11)
             p.setFont(f)
