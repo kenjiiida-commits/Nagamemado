@@ -18,6 +18,7 @@ import math
 import hashlib
 import threading
 import urllib.parse
+import json
 import sys
 import shutil
 import subprocess
@@ -32,7 +33,7 @@ from PySide6.QtCore import (
 from PySide6.QtGui import (
     QImageReader, QImage, QPixmap, QIcon, QStandardItemModel, QStandardItem,
     QAction, QKeySequence, QPainter, QColor, QDesktopServices, QImageIOHandler,
-    QFont, QPen, QBrush, QPainterPath,
+    QFont, QPen, QBrush, QPainterPath, QMovie,
 )
 from PySide6.QtNetwork import (
     QNetworkAccessManager, QNetworkRequest, QNetworkReply, QNetworkDiskCache,
@@ -43,7 +44,8 @@ from PySide6.QtWidgets import (
     QDockWidget, QTextBrowser, QVBoxLayout, QHBoxLayout, QGraphicsView,
     QGraphicsScene, QGraphicsPixmapItem, QMessageBox, QInputDialog,
     QFileDialog, QAbstractItemView, QStyle, QToolButton, QFrame, QSizePolicy,
-    QCheckBox, QStyledItemDelegate, QMenu,
+    QCheckBox, QStyledItemDelegate, QMenu, QDialog, QRadioButton, QDialogButtonBox,
+    QPushButton, QProgressBar, QScrollArea, QListWidget, QListWidgetItem, QGroupBox,
 )
 
 try:
@@ -54,7 +56,7 @@ except Exception:  # Pillow が無くても動くようにする
 
 APP_NAME = "ながめ窓"
 APP_ID = "nagamemado"
-VERSION = "0.4.0"
+VERSION = "0.5.0"
 
 PATH_ROLE = Qt.UserRole + 1
 SIZE_ROLE = Qt.UserRole + 2
@@ -692,6 +694,248 @@ def info_html(path):
 
 
 # ----------------------------------------------------------------------
+# お気に入り（★）：~/.local/share/nagamemado/favorites.json に保存
+# ----------------------------------------------------------------------
+class Favorites:
+    def __init__(self):
+        base = os.environ.get("XDG_DATA_HOME") or os.path.expanduser("~/.local/share")
+        self.file = os.path.join(base, "nagamemado", "favorites.json")
+        self.paths = set()
+        try:
+            with open(self.file, encoding="utf-8") as f:
+                self.paths = set(json.load(f))
+        except Exception:
+            pass
+
+    def has(self, p):
+        return p in self.paths
+
+    def set(self, paths, on):
+        for p in paths:
+            if on:
+                self.paths.add(p)
+            else:
+                self.paths.discard(p)
+        self.save()
+
+    def rename(self, old, new):
+        if old in self.paths:
+            self.paths.discard(old)
+            self.paths.add(new)
+            self.save()
+
+    def remove(self, p):
+        if p in self.paths:
+            self.paths.discard(p)
+            self.save()
+
+    def save(self):
+        try:
+            os.makedirs(os.path.dirname(self.file), exist_ok=True)
+            tmp = self.file + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(sorted(self.paths), f, ensure_ascii=False, indent=0)
+            os.replace(tmp, self.file)
+        except OSError:
+            pass
+
+
+FAV = None   # 起動時に作る
+
+
+# ----------------------------------------------------------------------
+# 位置情報を消して書き出す
+# ----------------------------------------------------------------------
+_XMP_SIGS = (b"http://ns.adobe.com/xap/1.0/\x00", b"http://ns.adobe.com/xmp/extension/\x00")
+
+
+def _exif_without_gps(raw_tiff):
+    """EXIF（TIFF形式）から位置情報だけを取り除いたものを返す"""
+    ex = Image.Exif()
+    ex.load(raw_tiff)
+    for ifd in (0x8769, 0xA005):
+        try:
+            ex.get_ifd(ifd)
+        except Exception:
+            pass
+    if 0x8825 in ex:
+        del ex[0x8825]
+    out = ex.tobytes()
+    return out if out.startswith(b"Exif\x00\x00") else b"Exif\x00\x00" + out
+
+
+def _clean_jpeg_bytes(data, mode):
+    """JPEGの写真の中身はそのままで、情報の部分だけ取り除く。mode: 'gps' か 'all'"""
+    if data[:2] != b"\xff\xd8":
+        raise ValueError("JPEGではありません")
+    out = bytearray(b"\xff\xd8")
+    i, orientation = 2, None
+    while i + 4 <= len(data):
+        if data[i] != 0xFF:
+            raise ValueError("JPEGの形が正しくありません")
+        marker = data[i + 1]
+        if marker == 0xDA:          # ここから先は写真の中身
+            break
+        seglen = int.from_bytes(data[i + 2:i + 4], "big")
+        seg = data[i:i + 2 + seglen]
+        body = seg[4:]
+        keep = True
+        if marker == 0xE1 and body.startswith(b"Exif\x00\x00"):
+            try:
+                ex = Image.Exif()
+                ex.load(bytes(body[6:]))
+                orientation = ex.get(0x0112)
+            except Exception:
+                pass
+            if mode == "gps":
+                payload = _exif_without_gps(bytes(body[6:]))
+                if len(payload) + 2 > 0xFFFF:
+                    raise ValueError("撮影情報が大きすぎます")
+                seg = b"\xff\xe1" + (len(payload) + 2).to_bytes(2, "big") + payload
+            else:
+                keep = False
+        elif marker == 0xE1 and body.startswith(_XMP_SIGS):
+            keep = False            # XMP にも位置情報が入ることがあるので消す
+        elif marker == 0xED and mode == "all":
+            keep = False            # IPTC など
+        elif marker == 0xFE and mode == "all":
+            keep = False            # コメント
+        if keep:
+            out += seg
+        i += 2 + seglen
+    if mode == "all" and orientation and orientation != 1:
+        out[2:2] = _exif_orientation_segment(orientation)   # 向きだけは残す
+    out += data[i:]
+    return bytes(out)
+
+
+def export_clean(src, dest, mode="gps", max_side=0):
+    """位置情報（mode='gps'）や撮影情報すべて（mode='all'）を消したコピーを dest に書く。
+    戻り値 (成功したか, 実際に書いたパス, 説明)"""
+    ext = os.path.splitext(src)[1].lower()
+    try:
+        if ext in HEIF_EXTS:
+            return False, dest, "HEIC はまだ書き出せません"
+        if max_side:
+            if not HAS_PIL:
+                return False, dest, "縮小には python3-pil が必要です"
+            from PIL import ImageOps
+            with Image.open(src) as im:
+                if getattr(im, "n_frames", 1) > 1:
+                    return False, dest, "動く画像は縮小できません"
+                im.load()
+                icc = im.info.get("icc_profile")
+                ex = im.getexif()
+                out = ImageOps.exif_transpose(im)
+            if max(out.size) > max_side:
+                out.thumbnail((max_side, max_side), Image.Resampling.LANCZOS)
+            fmt = {".png": "PNG", ".webp": "WEBP"}.get(ext, "JPEG")
+            if fmt == "JPEG" and ext not in JPEG_EXTS:
+                dest = os.path.splitext(dest)[0] + ".jpg"
+            kw = {}
+            if icc:
+                kw["icc_profile"] = icc
+            if mode == "gps" and ex:
+                for ifd in (0x8769, 0xA005):
+                    try:
+                        ex.get_ifd(ifd)
+                    except Exception:
+                        pass
+                if 0x8825 in ex:
+                    del ex[0x8825]
+                ex[0x0112] = 1
+                kw["exif"] = ex.tobytes()
+            if fmt == "JPEG":
+                if out.mode not in ("RGB", "L"):
+                    out = out.convert("RGB")
+                kw.update(quality=90)
+            elif fmt == "WEBP":
+                kw.update(quality=90)
+            out.save(dest, fmt, **kw)
+            how = "縮小して書き出し"
+        elif ext in JPEG_EXTS:
+            with open(src, "rb") as f:
+                data = f.read()
+            with open(dest, "wb") as f:
+                f.write(_clean_jpeg_bytes(data, mode))
+            how = "画質はそのまま"
+        elif HAS_PIL and ext in (".png", ".webp", ".tif", ".tiff"):
+            with Image.open(src) as im:
+                if getattr(im, "n_frames", 1) > 1:
+                    if not im.getexif():
+                        shutil.copyfile(src, dest)
+                        return True, dest, "そのままコピー"
+                    return False, dest, "動く画像は書き出せません"
+                im.load()
+                icc = im.info.get("icc_profile")
+                ex = im.getexif()
+                fmt = PIL_SAVE[ext]
+                if not ex:
+                    shutil.copyfile(src, dest)
+                    return True, dest, "そのままコピー（もともと情報なし）"
+                kw = {}
+                if icc:
+                    kw["icc_profile"] = icc
+                if mode == "gps":
+                    for ifd in (0x8769, 0xA005):
+                        try:
+                            ex.get_ifd(ifd)
+                        except Exception:
+                            pass
+                    if 0x8825 in ex:
+                        del ex[0x8825]
+                    kw["exif"] = ex.tobytes()
+                if fmt == "WEBP":
+                    kw.update(lossless=True)
+                im.save(dest, fmt, **kw)
+            how = "画質はそのまま"
+        else:
+            shutil.copyfile(src, dest)      # GIF・BMP などはもともと位置情報を持たない
+            how = "そのままコピー"
+    except Exception as e:
+        try:
+            os.remove(dest)
+        except OSError:
+            pass
+        return False, dest, f"書き出せませんでした：{e}"
+    if read_gps(dest) is not None:     # 念のため確かめる
+        try:
+            os.remove(dest)
+        except OSError:
+            pass
+        return False, dest, "位置情報を消しきれなかったので書き出しをやめました"
+    return True, dest, how
+
+
+# ----------------------------------------------------------------------
+# 似た写真を探す：見た目の指紋（dHash）
+# ----------------------------------------------------------------------
+def dhash(img):
+    """64ビットの「見た目の指紋」。似た写真ほど近い値になる"""
+    if img.isNull():
+        return None
+    g = img.convertToFormat(QImage.Format_Grayscale8).scaled(
+        9, 8, Qt.IgnoreAspectRatio, Qt.SmoothTransformation)
+    px = [[g.pixel(x, y) & 0xFF for x in range(9)] for y in range(8)]
+    flat = [c for row in px for c in row]
+    if max(flat) - min(flat) < 12:
+        return None          # ほぼ一色の画像は見た目では比べない
+    v = 0
+    for y in range(8):
+        for x in range(8):
+            v = (v << 1) | (1 if px[y][x] > px[y][x + 1] else 0)
+    return v
+
+
+def file_md5(path):
+    h = hashlib.md5()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+# ----------------------------------------------------------------------
 # 裏で画像を読み込む仕組み（画面が固まらないように）
 # ----------------------------------------------------------------------
 class LoaderSignals(QObject):
@@ -759,6 +1003,10 @@ class ImageView(QGraphicsView):
 
     def has_image(self):
         return not self._item.pixmap().isNull()
+
+    def set_frame(self, pm):
+        """動く画像の次のコマ（大きさや拡大率はそのまま）"""
+        self._item.setPixmap(pm)
 
     def set_image(self, img):
         pm = QPixmap.fromImage(img) if img is not None and not img.isNull() else QPixmap()
@@ -840,6 +1088,7 @@ class ViewerWindow(QMainWindow):
     currentChanged = Signal(str)
     fileTrashed = Signal(str)
     fileRotated = Signal(str)
+    favoriteChanged = Signal(str)
 
     CACHE_MAX = 6
 
@@ -883,6 +1132,7 @@ class ViewerWindow(QMainWindow):
         self._toast_timer = QTimer(self, singleShot=True, timeout=self.toast.hide)
 
         self.slide_timer = QTimer(self, timeout=self._slide_next)
+        self.movie = None
 
         self._build_actions()
         self.view.zoomChanged.connect(lambda *_: self._update_status())
@@ -947,11 +1197,14 @@ class ViewerWindow(QMainWindow):
                                 theme_icon(["dialog-information"], S.SP_MessageBoxInformation), True)
         self.a_trash = self._act("ゴミ箱へ", ["Delete"], self.trash_current,
                                  theme_icon(["user-trash"], S.SP_TrashIcon))
+        self.a_fav = self._act("お気に入り", ["*", "Ctrl+D"], self.toggle_favorite,
+                               theme_icon(["starred", "emblem-favorite", "bookmark-new"],
+                                          S.SP_DialogYesButton), True)
         self.a_close = self._act("閉じる", ["Esc"], self.on_escape)
 
         for a in (self.a_prev, self.a_next, None, self.a_zout, self.a_zin, self.a_fit,
                   self.a_1x, None, self.a_rl, self.a_rr, self.a_saverot, None, self.a_slide, self.a_full,
-                  self.a_info, None, self.a_trash):
+                  self.a_info, None, self.a_fav, self.a_trash):
             if a is None:
                 tb.addSeparator()
             else:
@@ -1007,9 +1260,12 @@ class ViewerWindow(QMainWindow):
         i = max(0, min(len(self.paths) - 1, i))
         self.index = i
         path = self.paths[i]
+        self._stop_movie()
         img = self._get_image(path)
         self.view.set_image(img)
+        self._start_movie(path)
         self.a_saverot.setEnabled(False)
+        self.a_fav.setChecked(FAV is not None and FAV.has(path))
         if img.isNull():
             self.show_toast("この画像は開けませんでした")
         self.setWindowTitle(f"{os.path.basename(path)} - {APP_NAME}")
@@ -1019,12 +1275,44 @@ class ViewerWindow(QMainWindow):
         self.currentChanged.emit(path)
         self._prefetch()
 
+    # --- 動く画像（GIF など） ---
+    def _start_movie(self, path):
+        r = QImageReader(path)
+        if not (r.supportsAnimation() and r.imageCount() != 1):
+            return
+        m = QMovie(path)
+        if not m.isValid():
+            return
+        m.setCacheMode(QMovie.CacheAll)
+        m.frameChanged.connect(lambda *_: self.view.set_frame(m.currentPixmap()))
+        self.movie = m
+        m.start()
+
+    def _stop_movie(self):
+        if self.movie is not None:
+            self.movie.stop()
+            self.movie.deleteLater()
+            self.movie = None
+
+    # --- お気に入り ---
+    def toggle_favorite(self):
+        if FAV is None or not (0 <= self.index < len(self.paths)):
+            return
+        p = self.paths[self.index]
+        on = not FAV.has(p)
+        FAV.set([p], on)
+        self.a_fav.setChecked(on)
+        self._update_status()
+        self.favoriteChanged.emit(p)
+        self.show_toast("★ お気に入りに入れました" if on else "お気に入りから外しました")
+
     def _update_status(self):
         if 0 <= self.index < len(self.paths):
             p = self.paths[self.index]
             pm = self.view._item.pixmap()
             dims = f"{pm.width()} × {pm.height()}" if not pm.isNull() else "—"
-            self.status.setText(f"{self.index + 1} / {len(self.paths)}　{os.path.basename(p)}　{dims}")
+            star = "★ " if FAV is not None and FAV.has(p) else ""
+            self.status.setText(f"{self.index + 1} / {len(self.paths)}　{star}{os.path.basename(p)}　{dims}")
         self.zoom_label.setText(f"{self.view.zoom_percent():.0f}%")
 
     def next(self):
@@ -1191,6 +1479,7 @@ class ViewerWindow(QMainWindow):
                             self.view.height() - self.toast.height() - 30)
 
     def closeEvent(self, e):
+        self._stop_movie()
         self.stop_slideshow(True)
         if self.isFullScreen():
             self.showNormal()
@@ -1322,6 +1611,7 @@ def lonlat_to_world(lon, lat, z):
 
 class MapView(QWidget):
     photoActivated = Signal(list, int)   # 開く写真の一覧, 何枚目か
+    viewChanged = Signal()               # 見ている範囲が変わった
     MARK = 56          # 地図上のサムネイルの大きさ
     POP = 300          # ポンと大きくしたときの大きさ
 
@@ -1367,6 +1657,8 @@ class MapView(QWidget):
         self._drag = None
         self._moved = False
         self._wheel_acc = 0
+        self.selected = set()      # 一覧で選んでいる写真
+        self._last_view = None
 
     # --- 写真データ ---
     def clear_photos(self):
@@ -1388,6 +1680,36 @@ class MapView(QWidget):
             self._cluster_z = None
             self._hover_cancel()
             self.update()
+
+    # --- 一覧との連動 ---
+    def set_selected(self, paths):
+        paths = set(paths)
+        if paths != self.selected:
+            self.selected = paths
+            self.update()
+
+    def center_on(self, path):
+        """その写真が画面の外にあれば、地図を動かして見せる"""
+        for p, lat, lon, _d in self.photos:
+            if p == path:
+                wx, wy = lonlat_to_world(lon, lat, self.z)
+                sx, sy = wx - (self.cx - self.width() / 2), wy - (self.cy - self.height() / 2)
+                m = 50
+                if not (m < sx < self.width() - m and m < sy < self.height() - m):
+                    self.cx, self.cy = wx, wy
+                    self._hover_cancel()
+                    self.update()
+                return True
+        return False
+
+    def visible_paths(self):
+        left, top = self.cx - self.width() / 2, self.cy - self.height() / 2
+        out = set()
+        for p, lat, lon, _d in self.photos:
+            wx, wy = lonlat_to_world(lon, lat, self.z)
+            if 0 <= wx - left <= self.width() and 0 <= wy - top <= self.height():
+                out.add(p)
+        return out
 
     def set_source(self, i):
         self.source = TILE_SOURCES[i]
@@ -1556,6 +1878,10 @@ class MapView(QWidget):
         self._draw_markers(p, left, top)
         self._draw_overlay(p)
         p.end()
+        view = (round(self.cx), round(self.cy), self.z, w, h, len(self.photos))
+        if view != self._last_view:
+            self._last_view = view
+            self.viewChanged.emit()
 
     def _draw_markers(self, p, left, top):
         if self._cluster_z != self.z:
@@ -1563,7 +1889,12 @@ class MapView(QWidget):
         self._marker_rects = []
         p.setRenderHint(QPainter.Antialiasing)
         M = self.MARK
-        for ci, (wx, wy, idxs) in enumerate(self.clusters):
+        order = list(range(len(self.clusters)))
+        if self.selected:     # 選んだ写真のマークは一番手前に
+            order.sort(key=lambda ci: any(self.photos[i][0] in self.selected
+                                          for i in self.clusters[ci][2]))
+        for ci in order:
+            wx, wy, idxs = self.clusters[ci]
             sx, sy = wx - left, wy - top
             if sx < -M or sy < -M or sx > self.width() + M or sy > self.height() + M:
                 continue
@@ -1583,6 +1914,9 @@ class MapView(QWidget):
                 p.setBrush(QColor(245, 245, 245))
                 p.drawRect(r.adjusted(4, -4, 4, -4).adjusted(-3, -3, 3, 3))
             p.setPen(Qt.NoPen)
+            if self.selected and any(self.photos[i][0] in self.selected for i in idxs):
+                p.setBrush(QColor(255, 120, 0))                       # 一覧で選んだ写真
+                p.drawRoundedRect(r.adjusted(-8, -8, 8, 8), 6, 6)
             p.setBrush(QColor(0, 0, 0, 70))
             p.drawRoundedRect(r.adjusted(-2, 0, 4, 5), 3, 3)          # 影
             p.setBrush(QColor(255, 255, 255))
@@ -1878,6 +2212,9 @@ class MapWindow(QMainWindow):
         self.sub_check.setChecked(self.settings.value("map_recursive", False, type=bool))
         self.sub_check.toggled.connect(self._on_recursive)
         tb.addWidget(self.sub_check)
+        self.filter_check = QCheckBox("地図に見えている写真だけ一覧に出す")
+        self.filter_check.toggled.connect(self._on_filter)
+        tb.addWidget(self.filter_check)
         tb.addSeparator()
         a = QAction(theme_icon(["view-refresh"], S.SP_BrowserReload), "読み直す", self)
         a.triggered.connect(lambda: (self.view.reload_tiles(), self.load_folder(self.folder, force=True)))
@@ -1890,10 +2227,22 @@ class MapWindow(QMainWindow):
         self.status = QLabel()
         self.statusBar().addWidget(self.status, 1)
         self.statusBar().addPermanentWidget(QLabel("ドラッグで移動・ホイールで拡大縮小・写真をクリックで表示　"))
+        self._filter_timer = QTimer(self, singleShot=True, interval=350, timeout=self._push_filter)
+        self.view.viewChanged.connect(lambda: self.filter_check.isChecked() and self._filter_timer.start())
 
         geo = self.settings.value("map_geometry")
         if geo is not None:
             self.restoreGeometry(geo)
+
+    def _on_filter(self, on):
+        if on:
+            self._push_filter()
+        else:
+            self.main.set_map_filter(None)
+
+    def _push_filter(self):
+        if self.filter_check.isChecked() and self.isVisible():
+            self.main.set_map_filter(self.view.visible_paths())
 
     def _on_source(self, i):
         self.settings.setValue("map_source", i)
@@ -1972,12 +2321,387 @@ class MapWindow(QMainWindow):
                                  else "このフォルダには位置情報付きの写真がありません")
             self.view.update()
         self.status.setText(f"位置情報のある写真 {n} 枚 ／ 全部で {total} 枚")
+        self.view.set_selected(self.main.selected_paths())
+        if self.filter_check.isChecked():
+            self._push_filter()
 
     def closeEvent(self, e):
         self.settings.setValue("map_geometry", self.saveGeometry())
+        if self.filter_check.isChecked():
+            self.filter_check.setChecked(False)      # 一覧の絞り込みを元に戻す
         if self.task is not None:
             self.task.cancelled = True
         self.view._hover_cancel()
+        super().closeEvent(e)
+
+
+# ----------------------------------------------------------------------
+# 位置情報を消して書き出す：設定の小窓
+# ----------------------------------------------------------------------
+class ExportDialog(QDialog):
+    def __init__(self, parent, count, settings):
+        super().__init__(parent)
+        self.settings = settings
+        self.setWindowTitle("位置情報を消して書き出す")
+        lay = QVBoxLayout(self)
+        lay.addWidget(QLabel(f"選んだ {count} 枚の写真から情報を消したコピーを作ります。\n"
+                             "元の写真はそのまま残ります。"))
+        box = QGroupBox("消す情報")
+        bl = QVBoxLayout(box)
+        self.r_gps = QRadioButton("撮影場所（位置情報）だけ消す　― 撮影日時やカメラ名は残る（おすすめ）")
+        self.r_all = QRadioButton("撮影情報をすべて消す　― 日時・カメラ名なども消える")
+        (self.r_all if settings.value("export_mode", "gps") == "all" else self.r_gps).setChecked(True)
+        bl.addWidget(self.r_gps)
+        bl.addWidget(self.r_all)
+        lay.addWidget(box)
+        row = QHBoxLayout()
+        self.c_resize = QCheckBox("長い辺を")
+        self.c_resize.setChecked(settings.value("export_resize", False, type=bool))
+        self.size_combo = QComboBox()
+        self.size_combo.addItems(["1280", "1600", "2048", "3000"])
+        self.size_combo.setCurrentText(str(settings.value("export_size", "2048")))
+        row.addWidget(self.c_resize)
+        row.addWidget(self.size_combo)
+        row.addWidget(QLabel("ピクセルに縮小する（SNSやメール向け）"))
+        row.addStretch(1)
+        lay.addLayout(row)
+        row = QHBoxLayout()
+        row.addWidget(QLabel("書き出し先："))
+        default = settings.value("export_dir", "") or os.path.join(
+            QStandardPaths.writableLocation(QStandardPaths.PicturesLocation) or QDir.homePath(), "共有用")
+        self.dest = QLineEdit(default)
+        row.addWidget(self.dest, 1)
+        b = QPushButton("選ぶ…")
+        b.clicked.connect(self._choose)
+        row.addWidget(b)
+        lay.addLayout(row)
+        bb = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        bb.button(QDialogButtonBox.Ok).setText("書き出す")
+        bb.button(QDialogButtonBox.Cancel).setText("やめる")
+        bb.accepted.connect(self.accept)
+        bb.rejected.connect(self.reject)
+        lay.addWidget(bb)
+        self.resize(560, 10)
+
+    def _choose(self):
+        d = QFileDialog.getExistingDirectory(self, "書き出し先のフォルダ", self.dest.text())
+        if d:
+            self.dest.setText(d)
+
+    def values(self):
+        mode = "all" if self.r_all.isChecked() else "gps"
+        size = int(self.size_combo.currentText()) if self.c_resize.isChecked() else 0
+        dest = os.path.expanduser(self.dest.text().strip())
+        self.settings.setValue("export_mode", mode)
+        self.settings.setValue("export_resize", self.c_resize.isChecked())
+        self.settings.setValue("export_size", self.size_combo.currentText())
+        self.settings.setValue("export_dir", dest)
+        return mode, size, dest
+
+
+# ----------------------------------------------------------------------
+# 似た写真・重複写真を探す
+# ----------------------------------------------------------------------
+class SimilarSignals(QObject):
+    progress = Signal(int, int, int)
+    done = Signal(int, list)        # 世代, [グループ: [(path, w, h, size, 同じファイルか)]]
+
+
+class SimilarTask(QRunnable):
+    def __init__(self, gen, paths, threshold, signals, cache):
+        super().__init__()
+        self.gen, self.paths, self.th, self.signals, self.cache = gen, paths, threshold, signals, cache
+        self.cancelled = False
+
+    def run(self):
+        info = []        # (path, size, w, h, hash)
+        n = len(self.paths)
+        try:
+            for i, p in enumerate(self.paths, 1):
+                if self.cancelled:
+                    return
+                try:
+                    st = os.stat(p)
+                except OSError:
+                    continue
+                key = (p, st.st_mtime)
+                c = self.cache.get(key)
+                if c is None:
+                    r = QImageReader(p)
+                    r.setAutoTransform(True)
+                    sz = r.size()
+                    w, h = sz.width(), sz.height()
+                    try:
+                        if r.transformation() & QImageIOHandler.Transformation.TransformationRotate90:
+                            w, h = h, w
+                    except Exception:
+                        pass
+                    c = (w, h, dhash(make_thumbnail(p, 256)))
+                    self.cache[key] = c
+                info.append((p, st.st_size, c[0], c[1], c[2]))
+                if i % 10 == 0 or i == n:
+                    self.signals.progress.emit(self.gen, i, n)
+
+            # まったく同じファイル（大きさが同じものだけ中身を比べる）
+            parent = list(range(len(info)))
+
+            def find(a):
+                while parent[a] != a:
+                    parent[a] = parent[parent[a]]
+                    a = parent[a]
+                return a
+
+            def union(a, b):
+                ra, rb = find(a), find(b)
+                if ra != rb:
+                    parent[rb] = ra
+            by_size = {}
+            for idx, t in enumerate(info):
+                by_size.setdefault(t[1], []).append(idx)
+            exact = set()
+            for idxs in by_size.values():
+                if len(idxs) < 2:
+                    continue
+                by_md5 = {}
+                for idx in idxs:
+                    if self.cancelled:
+                        return
+                    try:
+                        by_md5.setdefault(file_md5(info[idx][0]), []).append(idx)
+                    except OSError:
+                        pass
+                for same in by_md5.values():
+                    for idx in same[1:]:
+                        union(same[0], idx)
+                        exact.add(same[0])
+                        exact.add(idx)
+            # 見た目が似ているもの
+            hs = [(idx, t[4]) for idx, t in enumerate(info) if t[4] is not None]
+            th = self.th
+            for a in range(len(hs)):
+                if self.cancelled:
+                    return
+                ia, ha = hs[a]
+                for b in range(a + 1, len(hs)):
+                    if (ha ^ hs[b][1]).bit_count() <= th:
+                        union(ia, hs[b][0])
+            groups = {}
+            for idx in range(len(info)):
+                groups.setdefault(find(idx), []).append(idx)
+            out = []
+            for idxs in groups.values():
+                if len(idxs) < 2:
+                    continue
+                out.append([(info[i][0], info[i][2], info[i][3], info[i][1], i in exact) for i in idxs])
+            out.sort(key=lambda g: natural_key(os.path.basename(g[0][0])))
+            self.signals.done.emit(self.gen, out)
+        except RuntimeError:
+            pass
+
+
+class SimilarWindow(QMainWindow):
+    LEVELS = [("そっくりなものだけ", 4), ("ふつう", 8), ("ゆるめ", 12)]
+    MAX_FILES = 5000
+
+    def __init__(self, main):
+        super().__init__()
+        self.main = main
+        self.settings = main.settings
+        self.setWindowTitle(f"似た写真・重複写真を探す - {APP_NAME}")
+        self.resize(1000, 720)
+        self.gen = 0
+        self.task = None
+        self.cache = {}
+        self.pool = QThreadPool(self)
+        self.pool.setMaxThreadCount(1)
+        self.sig = SimilarSignals()
+        self.sig.progress.connect(self._on_progress)
+        self.sig.done.connect(self._on_done)
+        self.groups = []
+        self.lists = []
+
+        tb = QToolBar("探す")
+        tb.setMovable(False)
+        self.addToolBar(tb)
+        self.sub_check = QCheckBox("サブフォルダも含める")
+        tb.addWidget(self.sub_check)
+        tb.addSeparator()
+        tb.addWidget(QLabel(" 似ている度合い "))
+        self.level = QComboBox()
+        self.level.addItems([t for t, _ in self.LEVELS])
+        self.level.setCurrentIndex(int(self.settings.value("similar_level", 1)))
+        tb.addWidget(self.level)
+        b = QPushButton("探す")
+        b.clicked.connect(self.start)
+        tb.addWidget(b)
+        self.level.currentIndexChanged.connect(lambda i: (self.settings.setValue("similar_level", i), self.start()))
+        self.sub_check.toggled.connect(lambda *_: self.start())
+
+        central = QWidget()
+        lay = QVBoxLayout(central)
+        self.progress = QProgressBar()
+        self.progress.setTextVisible(True)
+        lay.addWidget(self.progress)
+        self.scroll = QScrollArea()
+        self.scroll.setWidgetResizable(True)
+        lay.addWidget(self.scroll, 1)
+        bottom = QHBoxLayout()
+        self.summary = QLabel()
+        bottom.addWidget(self.summary, 1)
+        self.trash_btn = QPushButton("チェックした写真をゴミ箱へ")
+        self.trash_btn.setIcon(theme_icon(["user-trash"], QStyle.SP_TrashIcon))
+        self.trash_btn.clicked.connect(self.trash_checked)
+        bottom.addWidget(self.trash_btn)
+        lay.addLayout(bottom)
+        self.setCentralWidget(central)
+        a = QAction("閉じる", self)
+        a.setShortcut(QKeySequence("Esc"))
+        a.triggered.connect(self.close)
+        self.addAction(a)
+
+    def start(self):
+        folder = self.main.folder
+        if not folder:
+            return
+        self.setWindowTitle(f"似た写真・重複写真を探す：{os.path.basename(folder) or folder} - {APP_NAME}")
+        if self.task is not None:
+            self.task.cancelled = True
+        paths = []
+        if self.sub_check.isChecked():
+            for root, dirs, files in os.walk(folder):
+                dirs[:] = sorted(d for d in dirs if not d.startswith("."))
+                for f in sorted(files, key=natural_key):
+                    if not f.startswith(".") and is_image(f):
+                        paths.append(os.path.join(root, f))
+        else:
+            paths = [p for p in self.main.all_paths_in_folder()]
+        too_many = len(paths) > self.MAX_FILES
+        paths = paths[:self.MAX_FILES]
+        self.gen += 1
+        self.progress.setRange(0, max(1, len(paths)))
+        self.progress.setValue(0)
+        self.progress.setFormat("写真を調べています… %v / %m 枚")
+        self.progress.show()
+        self._show_groups([])
+        self.summary.setText(f"多すぎるので最初の {self.MAX_FILES} 枚だけ調べます" if too_many else "")
+        th = self.LEVELS[self.level.currentIndex()][1]
+        self.task = SimilarTask(self.gen, paths, th, self.sig, self.cache)
+        self.task.setAutoDelete(False)
+        self.pool.start(self.task)
+
+    def _on_progress(self, gen, done, total):
+        if gen == self.gen:
+            self.progress.setValue(done)
+            if done >= total:
+                self.progress.setFormat("見比べています…")
+
+    def _on_done(self, gen, groups):
+        if gen != self.gen:
+            return
+        self.task = None
+        self.progress.hide()
+        self._show_groups(groups)
+
+    def _show_groups(self, groups):
+        self.groups = groups
+        self.lists = []
+        holder = QWidget()
+        v = QVBoxLayout(holder)
+        if not groups and self.task is None and self.gen:
+            lab = QLabel("似た写真・重複している写真は見つかりませんでした。")
+            lab.setStyleSheet("color:gray;font-size:12pt;padding:30px")
+            v.addWidget(lab)
+        for gi, g in enumerate(groups, 1):
+            same = all(t[4] for t in g)
+            title = QLabel(f"<b>グループ {gi}</b>　{len(g)} 枚　"
+                           + ("<span style='color:#c0392b'>まったく同じファイル</span>" if same
+                              else "よく似た写真"))
+            v.addWidget(title)
+            lw = QListWidget()
+            lw.setViewMode(QListView.IconMode)
+            lw.setFlow(QListView.LeftToRight)
+            lw.setWrapping(False)
+            lw.setMovement(QListView.Static)
+            lw.setIconSize(QSize(150, 150))
+            lw.setSpacing(6)
+            lw.setFixedHeight(235)
+            lw.setSelectionMode(QAbstractItemView.NoSelection)
+            # 一番よいもの（画素数→ファイルの大きさ→名前）を残す候補にする
+            best = max(range(len(g)), key=lambda i: (g[i][1] * g[i][2], g[i][3],
+                                                     [-ord(c) for c in os.path.basename(g[i][0])[:20]]))
+            for i, (p, w, h, size, _ex) in enumerate(g):
+                img = make_thumbnail(p, 150)
+                it = QListWidgetItem(QIcon(QPixmap.fromImage(img)) if not img.isNull() else QIcon(),
+                                     f"{os.path.basename(p)}\n{w}×{h}・{human_size(size)}"
+                                     + ("\n★残す候補" if i == best else ""))
+                it.setData(PATH_ROLE, p)
+                it.setToolTip(p)
+                it.setFlags(Qt.ItemIsEnabled | Qt.ItemIsUserCheckable)
+                it.setCheckState(Qt.Unchecked if i == best else Qt.Checked)
+                it.setSizeHint(QSize(190, 220))
+                lw.addItem(it)
+            lw.itemChanged.connect(lambda *_: self._update_summary())
+            lw.itemDoubleClicked.connect(
+                lambda it, lw=lw: self.main.open_viewer_paths(
+                    [lw.item(k).data(PATH_ROLE) for k in range(lw.count())], lw.row(it)))
+            v.addWidget(lw)
+            self.lists.append(lw)
+        v.addStretch(1)
+        self.scroll.setWidget(holder)
+        self._update_summary()
+
+    def checked_paths(self):
+        out = []
+        for lw in self.lists:
+            for k in range(lw.count()):
+                it = lw.item(k)
+                if it.checkState() == Qt.Checked:
+                    out.append(it.data(PATH_ROLE))
+        return out
+
+    def _update_summary(self):
+        if not self.groups:
+            self.trash_btn.setEnabled(False)
+            return
+        n = sum(len(g) for g in self.groups)
+        c = self.checked_paths()
+        size = sum(os.path.getsize(p) for p in c if os.path.exists(p))
+        self.summary.setText(f"{len(self.groups)} グループ・{n} 枚　｜　チェックした写真 {len(c)} 枚"
+                             f"（{human_size(size)}）　※ダブルクリックで大きく表示")
+        self.trash_btn.setEnabled(bool(c))
+
+    def trash_checked(self):
+        c = self.checked_paths()
+        if not c:
+            return
+        for lw in self.lists:      # 全部にチェックが付いたグループがあれば確認する
+            if lw.count() and all(lw.item(k).checkState() == Qt.Checked for k in range(lw.count())):
+                if QMessageBox.question(self, "確認", "全部にチェックが付いたグループがあります。\n"
+                                        "そのグループの写真は1枚も残りませんが、よろしいですか？",
+                                        QMessageBox.Yes | QMessageBox.No, QMessageBox.No) != QMessageBox.Yes:
+                    return
+                break
+        if QMessageBox.question(self, "ゴミ箱へ移動", f"チェックした {len(c)} 枚をゴミ箱へ移動しますか？",
+                                QMessageBox.Yes | QMessageBox.No, QMessageBox.Yes) != QMessageBox.Yes:
+            return
+        failed = []
+        for p in c:
+            if move_to_trash(p):
+                self.main._remove_path(p)
+                if FAV:
+                    FAV.remove(p)
+            else:
+                failed.append(os.path.basename(p))
+        if failed:
+            QMessageBox.warning(self, "一部失敗", "ゴミ箱へ移動できなかったもの：\n" + "\n".join(failed))
+        gone = set(c) - {p for p in c if os.path.exists(p)}
+        groups = [[t for t in g if t[0] not in gone] for g in self.groups]
+        self._show_groups([g for g in groups if len(g) >= 2])
+        self.main.statusBar().showMessage(f"{len(gone)} 枚をゴミ箱へ移動しました", 6000)
+
+    def closeEvent(self, e):
+        if self.task is not None:
+            self.task.cancelled = True
         super().closeEvent(e)
 
 
@@ -1998,7 +2722,22 @@ class ThumbDelegate(QStyledItemDelegate):
 
     def paint(self, p, option, index):
         if not index.data(HEADER_ROLE):
-            return super().paint(p, option, index)
+            super().paint(p, option, index)
+            path = index.data(PATH_ROLE)
+            if FAV is not None and path and FAV.has(path):
+                p.save()
+                p.setRenderHint(QPainter.Antialiasing)
+                r = QRect(option.rect.right() - 30, option.rect.top() + 4, 24, 24)
+                p.setPen(Qt.NoPen)
+                p.setBrush(QColor(0, 0, 0, 120))
+                p.drawEllipse(r)
+                f = QFont(option.font)
+                f.setPixelSize(17)
+                p.setFont(f)
+                p.setPen(QColor(255, 200, 40))
+                p.drawText(r.adjusted(0, -1, 0, 0), Qt.AlignCenter, "★")
+                p.restore()
+            return
         p.save()
         r = option.rect
         f = QFont(option.font)
@@ -2068,6 +2807,12 @@ class MainWindow(QMainWindow):
         self.date_signals = DateSignals()
         self.date_signals.done.connect(self._on_dates)
         self._hint = ""
+        self.fav_only = False
+        self.map_filter = None      # 地図に見えている写真だけ出すときの一覧
+        self.similar_win = None
+        global FAV
+        if FAV is None:
+            FAV = Favorites()
         global THUMB_CACHE_ON
         THUMB_CACHE_ON = self.settings.value("thumb_cache", True, type=bool)
         # マウスを乗せたときの拡大表示
@@ -2171,7 +2916,7 @@ class MainWindow(QMainWindow):
             if icon is not None:
                 a.setIcon(icon)
             a.setCheckable(checkable)
-            a.triggered.connect(slot)
+            (a.toggled if checkable else a.triggered).connect(slot)
             if on_list:   # 一覧にいるときだけ効くキー（入力欄の Delete などとぶつからないように）
                 a.setShortcutContext(Qt.WidgetWithChildrenShortcut)
                 self.list.addAction(a)
@@ -2202,6 +2947,14 @@ class MainWindow(QMainWindow):
         self.a_rotl = act("左に90°回転して保存", ["Ctrl+Alt+L"], lambda: self.rotate_selected(False),
                           theme_icon(["object-rotate-left"], S.SP_BrowserReload), True)
         self.a_files = act("ファイルマネージャで開く", [], self.open_in_file_manager)
+        self.a_fav = act("お気に入り（★）を付ける／外す", ["Ctrl+D", "*"], self.toggle_fav_selected,
+                         theme_icon(["starred", "emblem-favorite", "bookmark-new"], S.SP_DialogYesButton), True)
+        self.a_favonly = act("★の写真だけ表示", ["Ctrl+Shift+D"], self._toggle_fav_only,
+                             theme_icon(["starred", "emblem-favorite"], S.SP_DialogYesButton), checkable=True)
+        self.a_export = act("位置情報を消して書き出す…", ["Ctrl+E"], self.export_selected,
+                            theme_icon(["document-export", "document-send", "mail-send"], S.SP_DialogSaveButton), True)
+        self.a_similar = act("似た写真・重複を探す…", ["Ctrl+Shift+F"], self.open_similar,
+                             theme_icon(["edit-find", "system-search"], S.SP_FileDialogContentsView))
         self.a_map = act("地図で見る", ["Ctrl+G"], self.open_map,
                          theme_icon(["mark-location", "find-location", "applications-geography",
                                      "internet-web-browser"], S.SP_DriveNetIcon))
@@ -2210,7 +2963,8 @@ class MainWindow(QMainWindow):
         self.a_info.setShortcut(QKeySequence("Ctrl+I"))
         self.a_info.setIcon(theme_icon(["dialog-information"], S.SP_MessageBoxInformation))
 
-        for a in (self.a_open, self.a_up, self.a_reload, None, self.a_view, self.a_slide, self.a_map, None,
+        for a in (self.a_open, self.a_up, self.a_reload, None, self.a_view, self.a_slide, self.a_map,
+                  self.a_similar, None,
                   self.a_rename, self.a_copy, self.a_move, self.a_trash, None, self.a_info):
             if a is None:
                 tb.addSeparator()
@@ -2227,6 +2981,11 @@ class MainWindow(QMainWindow):
         self.path_edit.setPlaceholderText("フォルダの場所（入力して Enter）")
         self.path_edit.returnPressed.connect(lambda: self.load_folder(os.path.expanduser(self.path_edit.text().strip())))
         bar.addWidget(self.path_edit)
+        star_btn = QToolButton()
+        star_btn.setDefaultAction(self.a_favonly)
+        star_btn.setText("★だけ")
+        star_btn.setToolButtonStyle(Qt.ToolButtonTextBesideIcon)
+        bar.addWidget(star_btn)
         bar.addWidget(QLabel("　並び順 "))
         self.sort_combo = QComboBox()
         self.sort_combo.addItems([t for _k, t in SORT_MODES])
@@ -2263,13 +3022,13 @@ class MainWindow(QMainWindow):
         m.addSeparator()
         m.addAction(act("終了", ["Ctrl+Q"], self.close))
         m = mb.addMenu("編集(&E)")
-        for a in (self.a_rotr, self.a_rotl, None, self.a_rename, self.a_copy, self.a_move, self.a_trash,
-                  None, self.a_selall):
+        for a in (self.a_fav, None, self.a_rotr, self.a_rotl, None, self.a_rename, self.a_copy,
+                  self.a_move, self.a_trash, None, self.a_selall):
             m.addSeparator() if a is None else m.addAction(a)
         m = mb.addMenu("表示(&V)")
         m.addAction(self.a_view)
         m.addAction(self.a_slide)
-        m.addAction(self.a_map)
+        m.addAction(self.a_favonly)
         m.addAction(self.a_info)
         m.addSeparator()
         m.addAction(act("スライドショーの間隔…", [], self.set_interval))
@@ -2285,6 +3044,10 @@ class MainWindow(QMainWindow):
         self.a_tcache = act("サムネイルを保存して次回から速く表示", [], self._toggle_tcache, checkable=True)
         self.a_tcache.setChecked(THUMB_CACHE_ON)
         m.addAction(self.a_tcache)
+        m = mb.addMenu("ツール(&T)")
+        m.addAction(self.a_map)
+        m.addAction(self.a_similar)
+        m.addAction(self.a_export)
         m = mb.addMenu("ヘルプ(&H)")
         m.addAction(act("キー操作の一覧", ["F1"], self.show_keys))
         m.addAction(act(f"{APP_NAME}について", [], self.show_about))
@@ -2406,6 +3169,10 @@ class MainWindow(QMainWindow):
         """並べ替えて一覧を作り直す（撮影日時・更新日時のときは月ごとの見出し付き）"""
         mode, desc, folder = self.sort_mode(), self.order_btn.isChecked(), self.folder
         ents = list(self.entries)
+        if self.fav_only:
+            ents = [e for e in ents if FAV.has(os.path.join(folder, e[0]))]
+        if self.map_filter is not None:
+            ents = [e for e in ents if os.path.join(folder, e[0]) in self.map_filter]
         if mode == "taken":
             ents.sort(key=lambda e: (self._taken_key(os.path.join(folder, e[0]), e[2]),
                                      natural_key(e[0])), reverse=desc)
@@ -2455,6 +3222,13 @@ class MainWindow(QMainWindow):
         self._apply_grid()
         self.list.reset()
 
+        if not ents:
+            if self.entries and self.map_filter is not None:
+                self.empty_label.setText("地図に見えている範囲には、このフォルダの写真がありません")
+            elif self.entries and self.fav_only:
+                self.empty_label.setText("★の付いた写真はありません（Ctrl+D で★を付けられます）")
+            else:
+                self.empty_label.setText("このフォルダには写真がありません")
         self.empty_label.setVisible(not ents)
         self._place_empty_label()
         if select:
@@ -2676,22 +3450,33 @@ class MainWindow(QMainWindow):
         self.list.scrollTo(idx)
 
     def _on_selection(self):
+        if self.map_win is not None and self.map_win.isVisible():
+            sel = self.selected_paths()
+            self.map_win.view.set_selected(sel)
+            if len(sel) == 1:
+                self.map_win.view.center_on(sel[0])
         paths = self.selected_paths()
         total = len(self.items)
+        note = []
+        if self.fav_only:
+            note.append("★だけ表示中")
+        if self.map_filter is not None:
+            note.append("地図の範囲だけ表示中")
+        sfx = f"（{'・'.join(note)}）" if note else ""
         if not paths:
             self.info.setHtml(info_html(None))
-            self.status.setText(f"{total} 枚の写真{self._hint}")
+            self.status.setText(f"{total} 枚の写真{sfx}{self._hint}")
             return
         if len(paths) == 1:
             p = paths[0]
             self.info.setHtml(info_html(p))
             it = self.items.get(p)
             size = it.data(SIZE_ROLE) if it else 0
-            self.status.setText(f"{total} 枚の写真　｜　{os.path.basename(p)}（{human_size(size)}）")
+            self.status.setText(f"{total} 枚の写真{sfx}　｜　{os.path.basename(p)}（{human_size(size)}）")
         else:
             size = sum(self.items[p].data(SIZE_ROLE) or 0 for p in paths if p in self.items)
             self.info.setHtml(f"<p><b>{len(paths)} 枚</b>を選んでいます<br>合計 {human_size(size)}</p>")
-            self.status.setText(f"{total} 枚の写真　｜　{len(paths)} 枚選択（{human_size(size)}）")
+            self.status.setText(f"{total} 枚の写真{sfx}　｜　{len(paths)} 枚選択（{human_size(size)}）")
 
     def _on_sort_changed(self, *_):
         self._update_order_text()
@@ -2728,6 +3513,7 @@ class MainWindow(QMainWindow):
             self.viewer.currentChanged.connect(lambda p: self._select_path(p))
             self.viewer.fileTrashed.connect(self._remove_path)
             self.viewer.fileRotated.connect(self._refresh_thumb)
+            self.viewer.favoriteChanged.connect(self._on_fav_changed)
         self.viewer.view.upscale_small = self.a_upscale.isChecked()
         return self.viewer
 
@@ -2748,6 +3534,8 @@ class MainWindow(QMainWindow):
         self.map_win.load_folder(self.folder)
 
     def _remove_path(self, path):
+        if FAV is not None:
+            FAV.remove(path)
         if self.map_win is not None:
             self.map_win.view.remove_path(path)
         self.hover_cache.pop(path, None)
@@ -2845,6 +3633,104 @@ class MainWindow(QMainWindow):
         if path in self.selected_paths():
             self._sel_timer.start()
 
+    # --- お気に入り ---
+    def toggle_fav_selected(self):
+        paths = self.selected_paths()
+        if not paths:
+            return
+        on = not all(FAV.has(p) for p in paths)
+        FAV.set(paths, on)
+        self.statusBar().showMessage(
+            f"{len(paths)} 枚に★を付けました" if on else f"{len(paths)} 枚の★を外しました", 4000)
+        if self.fav_only and not on:
+            self._populate()
+        else:
+            self.list.viewport().update()
+        if self.viewer is not None and self.viewer.isVisible():
+            self.viewer._update_status()
+            cur = self.viewer.paths[self.viewer.index] if self.viewer.paths else None
+            self.viewer.a_fav.setChecked(bool(cur) and FAV.has(cur))
+
+    def _toggle_fav_only(self, on):
+        self.fav_only = on
+        if self.folder:
+            self._populate(keep=self.selected_paths())
+
+    def _on_fav_changed(self, path):
+        if self.fav_only:
+            self._populate(keep=self.selected_paths())
+        else:
+            self.list.viewport().update()
+
+    # --- 地図と連動 ---
+    def set_map_filter(self, paths):
+        if paths is None and self.map_filter is None:
+            return
+        if paths is not None and self.map_filter is not None and set(paths) == self.map_filter:
+            return
+        self.map_filter = None if paths is None else set(paths)
+        if self.folder:
+            keep = self.selected_paths()
+            self._populate(keep=keep)
+
+    def all_paths_in_folder(self):
+        """絞り込みに関係なく、今のフォルダの写真すべて"""
+        return [os.path.join(self.folder, e[0])
+                for e in sorted(self.entries, key=lambda e: natural_key(e[0]))]
+
+    # --- 書き出し・似た写真 ---
+    def export_selected(self):
+        paths = self.selected_paths()
+        if not paths:
+            QMessageBox.information(self, "位置情報を消して書き出す", "書き出す写真を選んでください。")
+            return
+        dlg = ExportDialog(self, len(paths), self.settings)
+        if dlg.exec() != QDialog.Accepted:
+            return
+        mode, size, dest = dlg.values()
+        if not dest:
+            return
+        try:
+            os.makedirs(dest, exist_ok=True)
+        except OSError as e:
+            QMessageBox.warning(self, "書き出し", f"書き出し先を作れませんでした：\n{e}")
+            return
+        done, failed, last = 0, [], None
+        QApplication.setOverrideCursor(Qt.WaitCursor)
+        try:
+            for p in paths:
+                target = unique_path(dest, os.path.basename(p))
+                ok, written, how = export_clean(p, target, mode, size)
+                if ok:
+                    done += 1
+                    last = written
+                else:
+                    failed.append(f"{os.path.basename(p)}（{how}）")
+                QApplication.processEvents()
+        finally:
+            QApplication.restoreOverrideCursor()
+        what = "撮影場所（位置情報）" if mode == "gps" else "撮影情報すべて"
+        msg = f"{done} 枚を、{what}を消して書き出しました。\n書き出し先：{dest}"
+        if failed:
+            msg += "\n\nできなかったもの：\n" + "\n".join(failed)
+        box = QMessageBox(QMessageBox.Warning if failed else QMessageBox.Information, "書き出し", msg, parent=self)
+        open_btn = box.addButton("書き出し先を開く", QMessageBox.ActionRole) if done else None
+        box.addButton(QMessageBox.Ok)
+        box.exec()
+        if open_btn is not None and box.clickedButton() is open_btn:
+            QDesktopServices.openUrl(QUrl.fromLocalFile(dest))
+
+    def open_similar(self):
+        if not self.folder:
+            return
+        if self.similar_win is None:
+            self.similar_win = SimilarWindow(self)
+            self.similar_win.setWindowIcon(self.windowIcon())
+        self.similar_win.show()
+        self.similar_win.raise_()
+        self.similar_win.activateWindow()
+        self.similar_win.start()
+
     def _context_menu(self, pos):
         idx = self.list.indexAt(pos)
         if idx.isValid() and not idx.data(HEADER_ROLE):
@@ -2855,8 +3741,8 @@ class MainWindow(QMainWindow):
             return
         self._hover_cancel()
         m = QMenu(self)
-        for a in (self.a_view, self.a_slide, None, self.a_rotr, self.a_rotl, None,
-                  self.a_rename, self.a_copy, self.a_move, self.a_trash):
+        for a in (self.a_view, self.a_slide, None, self.a_fav, None, self.a_rotr, self.a_rotl, None,
+                  self.a_export, None, self.a_rename, self.a_copy, self.a_move, self.a_trash):
             m.addSeparator() if a is None else m.addAction(a)
         m.exec(self.list.viewport().mapToGlobal(pos))
 
@@ -2888,6 +3774,7 @@ class MainWindow(QMainWindow):
             return
         try:
             os.rename(old, dst)
+            FAV.rename(old, dst)
         except OSError as e:
             QMessageBox.warning(self, "名前変更", f"変更できませんでした：\n{e}")
             return
@@ -2917,7 +3804,10 @@ class MainWindow(QMainWindow):
                 try:
                     if move:
                         shutil.move(p, target)
+                        fav = FAV.has(p)
                         self._remove_path(p)
+                        if fav:
+                            FAV.set([target], True)     # ★は移動先でも付いたまま
                     else:
                         shutil.copy2(p, target)
                     done += 1
@@ -2972,6 +3862,9 @@ class MainWindow(QMainWindow):
             "  Ctrl+I … 情報パネル　　Ctrl+R … 再読込\n"
             "  Ctrl+G … 地図で見る（位置情報付きの写真を地図に並べる）\n"
             "  Ctrl+Alt+R / Ctrl+Alt+L … 右 / 左に回転して保存（右クリックメニューにもあります）\n"
+            "  Ctrl+D / * … お気に入り（★）を付ける・外す　　Ctrl+Shift+D … ★だけ表示\n"
+            "  Ctrl+E … 位置情報を消して書き出す（SNS・メール用のコピーを作る）\n"
+            "  Ctrl+Shift+F … 似た写真・重複写真を探す\n"
             "  マウスを乗せる … サムネイルが大きくなる（表示メニューで切替）\n\n"
             "【大きく表示の画面】\n"
             "  → / Space / PageDown … 次へ\n"
@@ -2982,6 +3875,7 @@ class MainWindow(QMainWindow):
             "  ドラッグ … 写真を動かす\n"
             "  R / L … 右回転 / 左回転（見た目だけ）\n"
             "  Ctrl+S … 今の向きで保存（JPEGは画質そのまま）\n"
+            "  * / Ctrl+D … お気に入り（★）\n"
             "  S … スライドショー開始・停止\n"
             "  F / F11 / ダブルクリック … 全画面\n"
             "  I … 撮影情報を重ねて表示\n"
@@ -3027,6 +3921,8 @@ class MainWindow(QMainWindow):
             self.viewer.close()
         if self.map_win:
             self.map_win.close()
+        if self.similar_win:
+            self.similar_win.close()
         super().closeEvent(e)
 
 

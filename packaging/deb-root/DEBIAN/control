@@ -1,5 +1,5 @@
 Package: nagamemado
-Version: 0.4.0
+Version: 0.5.0
 Section: graphics
 Priority: optional
 Architecture: all
@@ -7,6 +7,14 @@ Depends: python3, python3-pyside6.qtcore, python3-pyside6.qtgui, python3-pyside6
 Recommends: python3-pil, qt6-image-formats-plugins, libqt6svg6, kimageformat6-plugins, libheif-plugin-libde265
 Maintainer: Kenji Iida <kenjiiida-commits@users.noreply.github.com>
 Homepage: https://github.com/kenjiiida-commits/Nagamemado
-Description: ながめ窓 - Ubuntu用の写真閲覧ソフト
- フォルダの写真をサムネイル一覧で表示し、大きく表示（拡大縮小・回転・全画面）、
- 撮影情報（EXIF）の表示、位置情報付き写真の地図表示（地理院地図）、スライドショー、ゴミ箱へ・名前変更・コピー・移動ができます。
+Description: Photo viewer for Ubuntu with thumbnails, map and slideshow
+ Nagamemado is a simple photo viewer written in Python and PySide6.
+ It shows the photos in a folder as thumbnails and opens them large with
+ zoom and rotation (lossless for JPEG). Other features:
+  - EXIF information (date, camera, exposure, location)
+  - Map view: geotagged photos on the GSI map of Japan
+  - Slideshow, favorites, sorting by date taken with monthly headers
+  - Finding similar or duplicate photos
+  - Exporting copies without location data for sharing
+  - HEIC (iPhone) support
+ The user interface is in Japanese.
