@@ -28,7 +28,7 @@ from collections import OrderedDict
 from PySide6.QtCore import (
     Qt, QObject, QRunnable, QThreadPool, Signal, QSize, QSettings, QTimer,
     QDir, QFile, QStandardPaths, QUrl, QRectF, QRect, QPoint,
-    QPropertyAnimation, QEasingCurve, QEvent, QPointF,
+    QPropertyAnimation, QEasingCurve, QEvent, QPointF, QSizeF,
 )
 from PySide6.QtGui import (
     QImageReader, QImage, QPixmap, QIcon, QStandardItemModel, QStandardItem,
@@ -48,6 +48,13 @@ from PySide6.QtWidgets import (
     QPushButton, QProgressBar, QScrollArea, QListWidget, QListWidgetItem, QGroupBox,
 )
 
+try:   # 動画の再生（python3-pyside6.qtmultimedia が無くても他は動く）
+    from PySide6.QtMultimedia import QMediaPlayer, QAudioOutput
+    from PySide6.QtMultimediaWidgets import QGraphicsVideoItem
+    HAS_MM = True
+except Exception:
+    HAS_MM = False
+
 try:
     from PIL import Image
     HAS_PIL = True
@@ -56,7 +63,7 @@ except Exception:  # Pillow が無くても動くようにする
 
 APP_NAME = "ながめ窓"
 APP_ID = "nagamemado"
-VERSION = "0.5.0"
+VERSION = "0.6.0"
 
 PATH_ROLE = Qt.UserRole + 1
 SIZE_ROLE = Qt.UserRole + 2
@@ -90,6 +97,114 @@ IMAGE_EXTS = set()
 
 def is_image(name):
     return os.path.splitext(name)[1].lower() in IMAGE_EXTS
+
+
+# ----------------------------------------------------------------------
+# 動画（スマホで撮った MP4 など）
+# ----------------------------------------------------------------------
+VIDEO_EXTS = {".mp4", ".mov", ".m4v", ".3gp", ".webm", ".mkv", ".avi"}
+FFMPEG = shutil.which("ffmpeg")
+FFPROBE = shutil.which("ffprobe")
+_VIDEO_META = {}
+
+
+def is_video(name):
+    return os.path.splitext(name)[1].lower() in VIDEO_EXTS
+
+
+def is_media(name):
+    return is_image(name) or is_video(name)
+
+
+def video_meta(path):
+    """動画の情報 {duration, width, height, taken, lat, lon} を ffprobe で読む（覚えておく）"""
+    try:
+        mtime = os.stat(path).st_mtime
+    except OSError:
+        return {}
+    key = (path, mtime)
+    if key in _VIDEO_META:
+        return _VIDEO_META[key]
+    meta = {}
+    if FFPROBE:
+        try:
+            r = subprocess.run([FFPROBE, "-v", "error", "-print_format", "json",
+                                "-show_format", "-show_streams", path],
+                               capture_output=True, timeout=20)
+            info = json.loads(r.stdout.decode("utf-8", "ignore") or "{}")
+        except Exception:
+            info = {}
+        fmt = info.get("format", {})
+        tags = {k.lower(): v for k, v in (fmt.get("tags") or {}).items()}
+        try:
+            meta["duration"] = float(fmt.get("duration", 0))
+        except ValueError:
+            pass
+        for st in info.get("streams", []):
+            if st.get("codec_type") == "video":
+                w, h = st.get("width"), st.get("height")
+                rot = 0
+                try:
+                    rot = int(float((st.get("tags") or {}).get("rotate", 0)))
+                except ValueError:
+                    pass
+                for sd in st.get("side_data_list", []) or []:
+                    if "rotation" in sd:
+                        try:
+                            rot = int(float(sd["rotation"]))
+                        except ValueError:
+                            pass
+                if w and h:
+                    if abs(rot) % 180 == 90:
+                        w, h = h, w
+                    meta["width"], meta["height"] = w, h
+                break
+        # 撮影日時（iPhone はその土地の時刻、Android は世界標準時で入っている）
+        ct = tags.get("com.apple.quicktime.creationdate") or tags.get("creation_time") or ""
+        if ct:
+            try:
+                d = datetime.datetime.fromisoformat(ct.replace("Z", "+00:00"))
+                if d.tzinfo is not None:
+                    d = d.astimezone()
+                if d.year > 1971:
+                    meta["taken"] = d.strftime("%Y:%m:%d %H:%M:%S")
+            except ValueError:
+                pass
+        loc = tags.get("com.apple.quicktime.location.iso6709") or tags.get("location") or ""
+        m = re.match(r"^([+-]\d+(?:\.\d+)?)([+-]\d+(?:\.\d+)?)", loc)
+        if m:
+            lat, lon = float(m.group(1)), float(m.group(2))
+            if -90 <= lat <= 90 and -180 <= lon <= 180 and (abs(lat) > 1e-6 or abs(lon) > 1e-6):
+                meta["lat"], meta["lon"] = lat, lon
+    _VIDEO_META[key] = meta
+    return meta
+
+
+def video_frame(path, size):
+    """動画の1コマを取り出して QImage にする（ffmpeg を使う）"""
+    if not FFMPEG:
+        return QImage()
+    dur = video_meta(path).get("duration") or 0
+    for t in ([min(1.0, dur * 0.1)] if dur else []) + [0]:
+        try:
+            r = subprocess.run(
+                [FFMPEG, "-v", "error", "-ss", f"{t:.2f}", "-i", path, "-frames:v", "1",
+                 "-vf", f"scale={size}:{size}:force_original_aspect_ratio=decrease",
+                 "-f", "image2pipe", "-vcodec", "png", "-"],
+                capture_output=True, timeout=30)
+            img = QImage.fromData(r.stdout, "PNG")
+            if not img.isNull():
+                return img
+        except Exception:
+            pass
+    return QImage()
+
+
+def fmt_duration(sec):
+    sec = int(round(sec or 0))
+    h, rest = divmod(sec, 3600)
+    m, s = divmod(rest, 60)
+    return f"{h}:{m:02d}:{s:02d}" if h else f"{m}:{s:02d}"
 
 
 def human_size(n):
@@ -195,12 +310,15 @@ def make_thumbnail(path, size):
         img = QImage(fn)
         if not img.isNull() and img.text("Thumb::MTime") == mtime and img.text("Thumb::URI") == uri:
             return _fit(img, size)
-    reader = QImageReader(path)
-    reader.setAutoTransform(True)
-    sz = reader.size()
-    if sz.isValid() and (sz.width() > bucket or sz.height() > bucket):
-        reader.setScaledSize(sz.scaled(bucket, bucket, Qt.KeepAspectRatio))
-    img = _fit(reader.read(), bucket)
+    if is_video(path):
+        img = video_frame(path, bucket)
+    else:
+        reader = QImageReader(path)
+        reader.setAutoTransform(True)
+        sz = reader.size()
+        if sz.isValid() and (sz.width() > bucket or sz.height() > bucket):
+            reader.setScaledSize(sz.scaled(bucket, bucket, Qt.KeepAspectRatio))
+        img = _fit(reader.read(), bucket)
     if img.isNull():
         return img
     if use_cache:
@@ -540,6 +658,8 @@ def _exif_dict(ex):
 
 def read_taken(path):
     """撮影日時 'YYYY:MM:DD HH:MM:SS'（無ければ空文字）"""
+    if is_video(path):
+        return video_meta(path).get("taken", "")
     d = get_exif(path)
     if not d:
         return ""
@@ -550,6 +670,19 @@ def read_taken(path):
 def read_exif(path):
     """(見出し, 値) のリストと、GPS座標（あれば）を返す"""
     rows, gps_pos = [], None
+    if is_video(path):
+        m = video_meta(path)
+        if m.get("taken"):
+            try:
+                txt = datetime.datetime.strptime(m["taken"], "%Y:%m:%d %H:%M:%S").strftime(
+                    "%Y年%m月%d日 %H:%M:%S")
+            except ValueError:
+                txt = m["taken"]
+            rows.append(("撮影日時", txt))
+        if "lat" in m:
+            gps_pos = (m["lat"], m["lon"])
+            rows.append(("撮影場所", f"{m['lat']:.6f}, {m['lon']:.6f}"))
+        return rows, gps_pos
     d = get_exif(path)
     if not d:
         return rows, gps_pos
@@ -646,6 +779,18 @@ def basic_info(path):
     rows.append(("ファイル名", os.path.basename(path)))
     rows.append(("場所", os.path.dirname(path)))
     rows.append(("ファイルサイズ", f"{human_size(st.st_size)}（{st.st_size:,} バイト）"))
+    if is_video(path):
+        m = video_meta(path)
+        rows.append(("種類", "動画"))
+        if m.get("duration"):
+            rows.append(("長さ", fmt_duration(m["duration"])))
+        if m.get("width"):
+            rows.append(("画面の大きさ", f"{m['width']} × {m['height']}"))
+        if not FFPROBE:
+            rows.append(("お知らせ", "動画の詳しい情報を見るには ffmpeg を入れてください"))
+        mt = datetime.datetime.fromtimestamp(st.st_mtime)
+        rows.append(("更新日時", mt.strftime("%Y年%m月%d日 %H:%M:%S")))
+        return rows
     reader = QImageReader(path)
     sz = reader.size()
     if sz.isValid():
@@ -813,6 +958,8 @@ def export_clean(src, dest, mode="gps", max_side=0):
     """位置情報（mode='gps'）や撮影情報すべて（mode='all'）を消したコピーを dest に書く。
     戻り値 (成功したか, 実際に書いたパス, 説明)"""
     ext = os.path.splitext(src)[1].lower()
+    if ext in VIDEO_EXTS:
+        return False, dest, "動画は書き出せません"
     try:
         if ext in HEIF_EXTS:
             return False, dest, "HEIC はまだ書き出せません"
@@ -979,6 +1126,7 @@ class FullTask(QRunnable):
 class ImageView(QGraphicsView):
     zoomChanged = Signal(float)
     doubleClicked = Signal()
+    viewMoved = Signal()        # 拡大率や表示位置が変わった（見比べの連動用）
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -1000,15 +1148,54 @@ class ImageView(QGraphicsView):
         self._scale = 1.0
         self._fit = True
         self.upscale_small = False
+        self._video = None      # 動画を表示しているときの QGraphicsVideoItem
+        self._vsize = None
+        self.horizontalScrollBar().valueChanged.connect(lambda *_: self.viewMoved.emit())
+        self.verticalScrollBar().valueChanged.connect(lambda *_: self.viewMoved.emit())
 
     def has_image(self):
-        return not self._item.pixmap().isNull()
+        return not self._item.pixmap().isNull() or self._video is not None
+
+    def _content(self):
+        """今表示しているもの（写真か動画）の (幅, 高さ, 部品)"""
+        if self._video is not None:
+            if self._vsize:
+                return self._vsize[0], self._vsize[1], self._video
+            return 0, 0, self._video
+        pm = self._item.pixmap()
+        return pm.width(), pm.height(), self._item
+
+    # --- 動画 ---
+    def show_video(self, item):
+        self._item.setPixmap(QPixmap())
+        if item.scene() is None:
+            self._scene.addItem(item)
+        item.show()
+        self._video = item
+        self._vsize = None
+        self._rot = 0
+        self._fit = True
+
+    def set_video_size(self, w, h):
+        if self._video is None or w <= 0 or h <= 0:
+            return
+        self._vsize = (w, h)
+        self._video.setSize(QSizeF(w, h))
+        self._scene.setSceneRect(QRectF(0, 0, w, h))
+        self.fit()
+
+    def hide_video(self):
+        if self._video is not None:
+            self._video.hide()
+        self._video = None
+        self._vsize = None
 
     def set_frame(self, pm):
         """動く画像の次のコマ（大きさや拡大率はそのまま）"""
         self._item.setPixmap(pm)
 
     def set_image(self, img):
+        self.hide_video()
         pm = QPixmap.fromImage(img) if img is not None and not img.isNull() else QPixmap()
         self._item.setPixmap(pm)
         self._item.setTransformOriginPoint(0, 0)
@@ -1023,28 +1210,42 @@ class ImageView(QGraphicsView):
         self.rotate(self._rot)
         self.zoomChanged.emit(self._scale)
 
-    def fit(self):
-        self._fit = True
-        pm = self._item.pixmap()
-        if pm.isNull():
-            self.resetTransform()
-            return
-        w, h = pm.width(), pm.height()
+    def fit_scale(self):
+        """画面に合わせたときの拡大率"""
+        w, h, _it = self._content()
+        if not w or not h:
+            return 1.0
         if self._rot % 180:
             w, h = h, w
         vw, vh = max(1, self.viewport().width() - 4), max(1, self.viewport().height() - 4)
         s = min(vw / w, vh / h)
-        if not self.upscale_small:
+        # 動画は小さくても画面に合わせて大きく見せる
+        if not self.upscale_small and self._video is None:
             s = min(s, 1.0)
-        self._scale = s
+        return s
+
+    def fit(self):
+        self._fit = True
+        w, h, item = self._content()
+        if not w or not h:
+            self.resetTransform()
+            return
+        self._scale = self.fit_scale()
         self._apply()
-        self.centerOn(self._item)
+        self.centerOn(item)
 
     def actual_size(self):
         self._fit = False
         self._scale = 1.0
         self._apply()
-        self.centerOn(self._item)
+        self.centerOn(self._content()[2])
+
+    def set_scale(self, s):
+        """拡大率を直接決める（見比べの連動用）"""
+        s = max(0.02, min(32.0, s))
+        self._fit = False
+        self._scale = s
+        self._apply()
 
     def zoom(self, factor):
         if not self.has_image():
@@ -1112,7 +1313,28 @@ class ViewerWindow(QMainWindow):
         self.view = ImageView()
         self.view.upscale_small = settings.value("upscale_small", False, type=bool)
         lay.addWidget(self.view)
+        # 動画の操作バー（動画のときだけ出す）
+        self.vbar = QWidget()
+        vl = QHBoxLayout(self.vbar)
+        vl.setContentsMargins(8, 4, 8, 4)
+        self.play_btn = QToolButton()
+        self._ic_play = theme_icon(["media-playback-start"], QStyle.SP_MediaPlay)
+        self._ic_pause = theme_icon(["media-playback-pause"], QStyle.SP_MediaPause)
+        self.play_btn.setIcon(self._ic_pause)
+        self.play_btn.setToolTip("再生／一時停止（Space）")
+        self.play_btn.clicked.connect(self.toggle_play)
+        vl.addWidget(self.play_btn)
+        self.seek = QSlider(Qt.Horizontal)
+        self.seek.setRange(0, 0)
+        self.seek.sliderMoved.connect(lambda v: self.player and self.player.setPosition(v))
+        vl.addWidget(self.seek, 1)
+        self.time_label = QLabel("0:00 / 0:00")
+        vl.addWidget(self.time_label)
+        self.vbar.hide()
+        lay.addWidget(self.vbar)
         self.setCentralWidget(central)
+        self.player = None
+        self._slideshow_on = False
 
         # 写真の上に重ねる情報表示
         self.overlay = QLabel(self.view)
@@ -1170,7 +1392,9 @@ class ViewerWindow(QMainWindow):
 
         self.a_prev = self._act("前へ", ["Left", "PgUp", "Backspace"], self.prev,
                                 theme_icon(["go-previous"], S.SP_ArrowLeft))
-        self.a_next = self._act("次へ", ["Right", "PgDown", "Space"], self.next,
+        self.a_space = self._act("次へ／再生", ["Space"], self._space)
+        self.a_extplay = self._act("動画を別のプレイヤーで開く", ["Return", "Enter"], self.open_external)
+        self.a_next = self._act("次へ", ["Right", "PgDown"], self.next,
                                 theme_icon(["go-next"], S.SP_ArrowRight))
         self.a_first = self._act("最初", ["Home"], lambda: self.show_index(0))
         self.a_last = self._act("最後", ["End"], lambda: self.show_index(len(self.paths) - 1))
@@ -1225,6 +1449,8 @@ class ViewerWindow(QMainWindow):
             self.start_slideshow()
 
     def _get_image(self, path):
+        if is_video(path):
+            return QImage()
         if path in self._cache:
             self._cache.move_to_end(path)
             return self._cache[path]
@@ -1243,6 +1469,8 @@ class ViewerWindow(QMainWindow):
             i = self.index + d
             if 0 <= i < len(self.paths):
                 p = self.paths[i]
+                if is_video(p):
+                    continue
                 if p not in self._cache and p not in self._pending:
                     self._pending.add(p)
                     self._pool.start(FullTask(p, self._signals))
@@ -1261,12 +1489,19 @@ class ViewerWindow(QMainWindow):
         self.index = i
         path = self.paths[i]
         self._stop_movie()
-        img = self._get_image(path)
-        self.view.set_image(img)
-        self._start_movie(path)
+        self._stop_video()
+        if is_video(path):
+            self._show_video(path)
+            img = None
+        else:
+            img = self._get_image(path)
+            self.view.set_image(img)
+            self._start_movie(path)
+            if self._slideshow_on and not self.slide_timer.isActive():
+                self.slide_timer.start(self.interval_ms())
         self.a_saverot.setEnabled(False)
         self.a_fav.setChecked(FAV is not None and FAV.has(path))
-        if img.isNull():
+        if img is not None and img.isNull():
             self.show_toast("この画像は開けませんでした")
         self.setWindowTitle(f"{os.path.basename(path)} - {APP_NAME}")
         self._update_status()
@@ -1274,6 +1509,84 @@ class ViewerWindow(QMainWindow):
             self._update_overlay()
         self.currentChanged.emit(path)
         self._prefetch()
+
+    # --- 動画 ---
+    def _ensure_player(self):
+        if self.player is None and HAS_MM:
+            self.player = QMediaPlayer(self)
+            if not os.environ.get("NAGAMEMADO_NO_AUDIO"):     # 音の出ない環境での確認用
+                self.audio = QAudioOutput(self)
+                self.player.setAudioOutput(self.audio)
+            self.vitem = QGraphicsVideoItem()
+            self.vitem.nativeSizeChanged.connect(
+                lambda sz: self.view.set_video_size(sz.width(), sz.height()))
+            self.player.setVideoOutput(self.vitem)
+            self.player.positionChanged.connect(self._on_position)
+            self.player.durationChanged.connect(lambda d: self.seek.setRange(0, d))
+            self.player.playbackStateChanged.connect(
+                lambda st: self.play_btn.setIcon(self._ic_pause if st == QMediaPlayer.PlayingState
+                                                 else self._ic_play))
+            self.player.mediaStatusChanged.connect(self._on_media_status)
+            self.player.errorOccurred.connect(
+                lambda *_: self.show_toast("この動画は再生できませんでした（Enter で別のプレイヤー）", 3000))
+        return self.player
+
+    def _show_video(self, path):
+        if self._ensure_player() is None:
+            # 再生の部品が無いときはサムネイルを出して、別のプレイヤーで開けるようにする
+            self.view.set_image(make_thumbnail(path, 512))
+            self.show_toast("動画です。Enter で動画プレイヤーを開きます", 3000)
+            return
+        if self._slideshow_on:
+            self.slide_timer.stop()      # 動画は最後まで流してから次へ
+        self.view.show_video(self.vitem)
+        m = video_meta(path)
+        if m.get("width"):
+            self.view.set_video_size(m["width"], m["height"])
+        self.vbar.show()
+        self.player.setSource(QUrl.fromLocalFile(path))
+        self.player.play()
+
+    def _stop_video(self):
+        if self.player is not None:
+            self.player.stop()
+            self.player.setSource(QUrl())
+        self.view.hide_video()
+        self.vbar.hide()
+
+    def _on_position(self, pos):
+        if not self.seek.isSliderDown():
+            self.seek.setValue(pos)
+        self.time_label.setText(f"{fmt_duration(pos / 1000)} / {fmt_duration(self.player.duration() / 1000)}")
+
+    def _on_media_status(self, st):
+        if st == QMediaPlayer.EndOfMedia and self._slideshow_on:
+            self._slide_next()
+
+    def toggle_play(self):
+        if self.player is None:
+            return
+        if self.player.playbackState() == QMediaPlayer.PlayingState:
+            self.player.pause()
+        else:
+            if self.player.mediaStatus() == QMediaPlayer.EndOfMedia:
+                self.player.setPosition(0)
+            self.player.play()
+
+    def _current_is_video(self):
+        return 0 <= self.index < len(self.paths) and is_video(self.paths[self.index])
+
+    def _space(self):
+        if self._current_is_video() and self.player is not None:
+            self.toggle_play()
+        else:
+            self.next()
+
+    def open_external(self):
+        if self._current_is_video():
+            if self.player is not None:
+                self.player.pause()
+            QDesktopServices.openUrl(QUrl.fromLocalFile(self.paths[self.index]))
 
     # --- 動く画像（GIF など） ---
     def _start_movie(self, path):
@@ -1311,6 +1624,9 @@ class ViewerWindow(QMainWindow):
             p = self.paths[self.index]
             pm = self.view._item.pixmap()
             dims = f"{pm.width()} × {pm.height()}" if not pm.isNull() else "—"
+            if is_video(p):
+                m = video_meta(p)
+                dims = "動画 " + fmt_duration(m.get("duration", 0))
             star = "★ " if FAV is not None and FAV.has(p) else ""
             self.status.setText(f"{self.index + 1} / {len(self.paths)}　{star}{os.path.basename(p)}　{dims}")
         self.zoom_label.setText(f"{self.view.zoom_percent():.0f}%")
@@ -1395,21 +1711,24 @@ class ViewerWindow(QMainWindow):
         return int(float(self.settings.value("slide_interval", 4)) * 1000)
 
     def start_slideshow(self):
-        self.slide_timer.start(self.interval_ms())
+        self._slideshow_on = True
+        if not self._current_is_video():
+            self.slide_timer.start(self.interval_ms())
         self.a_slide.setChecked(True)
         self.a_slide.setText("停止")
         self.show_toast(f"▶ スライドショー（{self.interval_ms() / 1000:g}秒ごと）　S / Esc で止めます", 2500)
 
     def stop_slideshow(self, quiet=False):
-        if self.slide_timer.isActive():
-            self.slide_timer.stop()
-            if not quiet:
-                self.show_toast("■ スライドショーを止めました")
+        was = self._slideshow_on
+        self._slideshow_on = False
+        self.slide_timer.stop()
+        if was and not quiet:
+            self.show_toast("■ スライドショーを止めました")
         self.a_slide.setChecked(False)
         self.a_slide.setText("スライドショー")
 
     def toggle_slideshow(self):
-        if self.slide_timer.isActive():
+        if self._slideshow_on:
             self.stop_slideshow()
         else:
             self.start_slideshow()
@@ -1438,7 +1757,7 @@ class ViewerWindow(QMainWindow):
             self.showFullScreen()
 
     def on_escape(self):
-        if self.slide_timer.isActive():
+        if self._slideshow_on:
             self.stop_slideshow()
         elif self.isFullScreen():
             self.toggle_fullscreen()
@@ -1449,7 +1768,7 @@ class ViewerWindow(QMainWindow):
     def trash_current(self):
         if not (0 <= self.index < len(self.paths)):
             return
-        was_running = self.slide_timer.isActive()
+        was_running = self._slideshow_on
         self.stop_slideshow(True)
         p = self.paths[self.index]
         r = QMessageBox.question(self, "ゴミ箱へ移動",
@@ -1480,6 +1799,7 @@ class ViewerWindow(QMainWindow):
 
     def closeEvent(self, e):
         self._stop_movie()
+        self._stop_video()
         self.stop_slideshow(True)
         if self.isFullScreen():
             self.showNormal()
@@ -1532,6 +1852,9 @@ class HoverPopup(QLabel):
 # ----------------------------------------------------------------------
 def read_gps(path):
     """(緯度, 経度, 撮影日時文字列) を返す。位置情報が無ければ None"""
+    if is_video(path):
+        m = video_meta(path)
+        return (m["lat"], m["lon"], m.get("taken", "")) if "lat" in m else None
     d = get_exif(path)
     if not d:
         return None
@@ -1659,6 +1982,7 @@ class MapView(QWidget):
         self._wheel_acc = 0
         self.selected = set()      # 一覧で選んでいる写真
         self._last_view = None
+        self.show_route = False    # 撮影順に線でつなぐ
 
     # --- 写真データ ---
     def clear_photos(self):
@@ -1875,7 +2199,11 @@ class MapView(QWidget):
             if key not in visible:
                 reply.abort()
 
+        if self.show_route:
+            self._draw_route(p, left, top)
         self._draw_markers(p, left, top)
+        if self.show_route:
+            self._draw_route_legend(p)
         self._draw_overlay(p)
         p.end()
         view = (round(self.cx), round(self.cy), self.z, w, h, len(self.photos))
@@ -1939,6 +2267,114 @@ class MapView(QWidget):
                 p.setPen(Qt.white)
                 p.drawText(badge, Qt.AlignCenter, txt)
             self._marker_rects.append((r.adjusted(-3, -10, 10, 3), ci))
+
+    ROUTE_COLORS = ["#1f77d4", "#e8590c", "#2b9348", "#9c36b5", "#d6336c",
+                    "#0b7285", "#a66f00", "#5f3dc4", "#c92a2a", "#2f9e44"]
+
+    def _route_points(self):
+        """撮影日時のある写真を、撮影した順に"""
+        pts = [t for t in self.photos if t[3]]
+        pts.sort(key=lambda t: t[3])
+        return pts
+
+    def _draw_route(self, p, left, top):
+        pts = self._route_points()
+        if len(pts) < 2:
+            return
+        days = []
+        for t in pts:
+            d = t[3][:10]
+            if not days or days[-1] != d:
+                days.append(d)
+        color_of = {d: QColor(self.ROUTE_COLORS[i % len(self.ROUTE_COLORS)]) for i, d in enumerate(days)}
+        xy = []
+        for t in pts:
+            wx, wy = lonlat_to_world(t[2], t[1], self.z)
+            xy.append((QPointF(wx - left, wy - top), t[3][:10]))
+        p.save()
+        p.setRenderHint(QPainter.Antialiasing)
+        for (a, da), (b, db) in zip(xy, xy[1:]):
+            if (a - b).manhattanLength() < 1:
+                continue
+            if da == db:
+                pen = QPen(color_of[da], 4)
+            else:      # 日をまたぐ移動は点線
+                pen = QPen(QColor(90, 90, 90, 200), 2, Qt.DashLine)
+            pen.setCapStyle(Qt.RoundCap)
+            p.setPen(pen)
+            p.drawLine(a, b)
+            dx, dy = b.x() - a.x(), b.y() - a.y()
+            ln = math.hypot(dx, dy)
+            if ln > 45 and da == db:     # 進む向きの矢印
+                ux, uy = dx / ln, dy / ln
+                m = QPointF((a.x() + b.x()) / 2, (a.y() + b.y()) / 2)
+                tip = QPointF(m.x() + ux * 7, m.y() + uy * 7)
+                l1 = QPointF(m.x() - ux * 7 - uy * 6, m.y() - uy * 7 + ux * 6)
+                l2 = QPointF(m.x() - ux * 7 + uy * 6, m.y() - uy * 7 - ux * 6)
+                path = QPainterPath(tip)
+                path.lineTo(l1)
+                path.lineTo(l2)
+                path.closeSubpath()
+                p.fillPath(path, color_of[da])
+        p.restore()
+
+    def _draw_route_legend(self, p):
+        pts = self._route_points()
+        if len(pts) < 2:
+            return
+        # スタートとゴール（写真のマークより手前に、少し右上にずらして描く）
+        left, top = self.cx - self.width() / 2, self.cy - self.height() / 2
+        p.save()
+        p.setRenderHint(QPainter.Antialiasing)
+        f = QFont(self.font())
+        f.setBold(True)
+        f.setPixelSize(12)
+        p.setFont(f)
+        for t, txt, col in ((pts[0], "S", QColor(46, 160, 67)), (pts[-1], "G", QColor(210, 40, 40))):
+            wx, wy = lonlat_to_world(t[2], t[1], self.z)
+            r = QRectF(wx - left - 38, wy - top - 38, 24, 24)
+            p.setPen(QPen(Qt.white, 2))
+            p.setBrush(col)
+            p.drawEllipse(r)
+            p.setPen(Qt.white)
+            p.drawText(r, Qt.AlignCenter, txt)
+        p.restore()
+        days = []
+        for t in pts:
+            d = t[3][:10]
+            if not days or days[-1] != d:
+                days.append(d)
+        p.save()
+        f = QFont(self.font())
+        f.setPointSizeF(9)
+        p.setFont(f)
+        fm = p.fontMetrics()
+        shown = days[:12]
+        lines = []
+        for i, d in enumerate(shown):
+            try:
+                txt = datetime.datetime.strptime(d, "%Y:%m:%d").strftime("%Y/%m/%d")
+            except ValueError:
+                txt = d
+            lines.append((QColor(self.ROUTE_COLORS[i % len(self.ROUTE_COLORS)]), txt))
+        if len(days) > len(shown):
+            lines.append((None, f"ほか {len(days) - len(shown)} 日"))
+        h = fm.height() + 4
+        box = QRect(10, 10, max(fm.horizontalAdvance("ほか 99 日"), fm.horizontalAdvance("2026/12/31")) + 42,
+                    h * (len(lines) + 1) + 8)
+        p.setPen(Qt.NoPen)
+        p.setBrush(QColor(255, 255, 255, 215))
+        p.drawRoundedRect(box, 6, 6)
+        p.setPen(QColor(40, 40, 40))
+        p.drawText(QRect(box.left() + 8, box.top() + 4, box.width(), h), Qt.AlignVCenter, "撮影した日")
+        for i, (col, txt) in enumerate(lines, 1):
+            y = box.top() + 4 + h * i
+            if col is not None:
+                p.setPen(QPen(col, 4))
+                p.drawLine(box.left() + 10, y + h // 2, box.left() + 26, y + h // 2)
+            p.setPen(QColor(40, 40, 40))
+            p.drawText(QRect(box.left() + 32, y, box.width(), h), Qt.AlignVCenter, txt)
+        p.restore()
 
     def _draw_overlay(self, p):
         # 出典表示（地理院タイルの利用ルール）
@@ -2212,6 +2648,12 @@ class MapWindow(QMainWindow):
         self.sub_check.setChecked(self.settings.value("map_recursive", False, type=bool))
         self.sub_check.toggled.connect(self._on_recursive)
         tb.addWidget(self.sub_check)
+        self.route_check = QCheckBox("撮影順にルートを描く")
+        self.route_check.setChecked(self.settings.value("map_route", False, type=bool))
+        self.view.show_route = self.route_check.isChecked()
+        self.route_check.toggled.connect(self._on_route)
+        tb.addWidget(self.route_check)
+        tb.addSeparator()
         self.filter_check = QCheckBox("地図に見えている写真だけ一覧に出す")
         self.filter_check.toggled.connect(self._on_filter)
         tb.addWidget(self.filter_check)
@@ -2233,6 +2675,11 @@ class MapWindow(QMainWindow):
         geo = self.settings.value("map_geometry")
         if geo is not None:
             self.restoreGeometry(geo)
+
+    def _on_route(self, on):
+        self.settings.setValue("map_route", on)
+        self.view.show_route = on
+        self.view.update()
 
     def _on_filter(self, on):
         if on:
@@ -2258,7 +2705,7 @@ class MapWindow(QMainWindow):
             for root, dirs, files in os.walk(folder):
                 dirs[:] = sorted(d for d in dirs if not d.startswith("."))
                 for f in sorted(files, key=natural_key):
-                    if not f.startswith(".") and is_image(f):
+                    if not f.startswith(".") and is_media(f):
                         paths.append(os.path.join(root, f))
                         if len(paths) >= self.MAX_FILES:
                             return paths
@@ -2266,7 +2713,7 @@ class MapWindow(QMainWindow):
             try:
                 with os.scandir(folder) as it:
                     for e in it:
-                        if e.is_file() and not e.name.startswith(".") and is_image(e.name):
+                        if e.is_file() and not e.name.startswith(".") and is_media(e.name):
                             paths.append(e.path)
             except OSError:
                 pass
@@ -2333,6 +2780,162 @@ class MapWindow(QMainWindow):
             self.task.cancelled = True
         self.view._hover_cancel()
         super().closeEvent(e)
+
+
+# ----------------------------------------------------------------------
+# 2枚並べて見比べる
+# ----------------------------------------------------------------------
+class ComparePanel(QWidget):
+    def __init__(self, owner, side):
+        super().__init__()
+        self.owner, self.side, self.path = owner, side, None
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(2, 2, 2, 2)
+        self.view = ImageView()
+        lay.addWidget(self.view, 1)
+        self.label = QLabel()
+        self.label.setTextFormat(Qt.RichText)
+        self.label.setAlignment(Qt.AlignCenter)
+        lay.addWidget(self.label)
+        row = QHBoxLayout()
+        row.addStretch(1)
+        self.fav_btn = QPushButton("★ お気に入り")
+        self.fav_btn.setCheckable(True)
+        self.fav_btn.clicked.connect(self.toggle_fav)
+        row.addWidget(self.fav_btn)
+        self.trash_btn = QPushButton(theme_icon(["user-trash"], QStyle.SP_TrashIcon), "こちらをゴミ箱へ")
+        self.trash_btn.clicked.connect(self.trash)
+        row.addWidget(self.trash_btn)
+        row.addStretch(1)
+        lay.addLayout(row)
+
+    def set_path(self, path):
+        self.path = path
+        img, _err = load_image(path)
+        self.view.set_image(img)
+        info = dict(basic_info(path))
+        rows, _pos = read_exif(path)
+        taken = dict(rows).get("撮影日時", "")
+        self.label.setText(f"<b>{os.path.basename(path)}</b><br>{info.get('画素数', '')}　"
+                           f"{info.get('ファイルサイズ', '').split('（')[0]}<br>{taken}")
+        self.fav_btn.setChecked(FAV.has(path))
+        self.fav_btn.setEnabled(True)
+        self.trash_btn.setEnabled(True)
+
+    def toggle_fav(self):
+        if self.path:
+            FAV.set([self.path], self.fav_btn.isChecked())
+            self.owner.main._on_fav_changed(self.path)
+
+    def trash(self):
+        if not self.path:
+            return
+        if QMessageBox.question(self, "ゴミ箱へ移動", f"「{os.path.basename(self.path)}」をゴミ箱へ移動しますか？",
+                                QMessageBox.Yes | QMessageBox.No, QMessageBox.Yes) != QMessageBox.Yes:
+            return
+        if move_to_trash(self.path):
+            self.owner.main._remove_path(self.path)
+            self.label.setText(f"<span style='color:gray'>「{os.path.basename(self.path)}」は"
+                               "ゴミ箱へ移動しました</span>")
+            self.view.set_image(None)
+            self.path = None
+            self.fav_btn.setEnabled(False)
+            self.trash_btn.setEnabled(False)
+        else:
+            QMessageBox.warning(self, "失敗", "ゴミ箱へ移動できませんでした。")
+
+
+class CompareWindow(QMainWindow):
+    def __init__(self, main):
+        super().__init__()
+        self.main = main
+        self.setWindowTitle(f"2枚並べて見比べる - {APP_NAME}")
+        self.resize(1300, 800)
+        self._syncing = False
+        S = QStyle.StandardPixmap
+        tb = QToolBar("見比べ")
+        tb.setMovable(False)
+        tb.setToolButtonStyle(Qt.ToolButtonTextUnderIcon)
+        self.addToolBar(tb)
+
+        def act(text, keys, slot, icon):
+            a = QAction(icon, text, self)
+            a.setShortcuts([QKeySequence(k) for k in keys])
+            a.triggered.connect(slot)
+            tb.addAction(a)
+            self.addAction(a)
+            return a
+        act("全体", ["0"], lambda: [p.view.fit() for p in self.panels],
+            theme_icon(["zoom-fit-best"], S.SP_TitleBarMaxButton))
+        act("等倍", ["1"], self._actual, theme_icon(["zoom-original"], S.SP_TitleBarNormalButton))
+        act("拡大", ["+", "="], lambda: self.panels[0].view.zoom(1.25), theme_icon(["zoom-in"], S.SP_ArrowUp))
+        act("縮小", ["-"], lambda: self.panels[0].view.zoom(0.8), theme_icon(["zoom-out"], S.SP_ArrowDown))
+        act("左右を入れ替え", ["X"], self.swap, theme_icon(["object-flip-horizontal"], S.SP_BrowserReload))
+        tb.addSeparator()
+        self.link = QCheckBox("拡大と位置を連動する")
+        self.link.setChecked(True)
+        tb.addWidget(self.link)
+        a = QAction("閉じる", self)
+        a.setShortcut(QKeySequence("Esc"))
+        a.triggered.connect(self.close)
+        self.addAction(a)
+
+        central = QWidget()
+        lay = QHBoxLayout(central)
+        lay.setContentsMargins(4, 4, 4, 4)
+        self.panels = [ComparePanel(self, 0), ComparePanel(self, 1)]
+        for i, pn in enumerate(self.panels):
+            lay.addWidget(pn, 1)
+            pn.view.viewMoved.connect(lambda i=i: self._sync(i))
+            pn.view.zoomChanged.connect(lambda *_, i=i: self._sync(i))
+        self.setCentralWidget(central)
+        self.statusBar().showMessage("ホイールで拡大、ドラッグで移動すると、もう片方も同じ場所を見せます")
+
+    def set_pair(self, a, b):
+        for pn, p in zip(self.panels, (a, b)):
+            pn.set_path(p)
+        QTimer.singleShot(0, lambda: [pn.view.fit() for pn in self.panels])
+
+    def swap(self):
+        a, b = self.panels[0].path, self.panels[1].path
+        if a and b:
+            self.set_pair(b, a)
+
+    def _actual(self):
+        self.panels[0].view.actual_size()
+        self._sync(0)
+
+    def _sync(self, i):
+        if self._syncing or not self.link.isChecked():
+            return
+        src, dst = self.panels[i].view, self.panels[1 - i].view
+        ws, hs, _a = src._content()
+        wd, hd, _b = dst._content()
+        if not (ws and hs and wd and hd):
+            return
+        self._syncing = True
+        try:
+            rel = src._scale / max(1e-6, src.fit_scale())
+            dst.set_scale(dst.fit_scale() * rel)
+            c = src.mapToScene(src.viewport().rect().center())
+            dst.centerOn(c.x() / ws * wd, c.y() / hs * hd)
+        finally:
+            self._syncing = False
+
+    def resizeEvent(self, e):
+        super().resizeEvent(e)
+        for pn in self.panels:
+            if pn.view._fit:
+                pn.view.fit()
+
+
+def find_tsumugi():
+    """つむぎ窓（tsumugi-mado）の場所。入っていなければ None"""
+    for n in ("tsumugi-mado", "tsumugimado"):
+        p = shutil.which(n)
+        if p:
+            return p
+    return None
 
 
 # ----------------------------------------------------------------------
@@ -2574,7 +3177,7 @@ class SimilarWindow(QMainWindow):
                     if not f.startswith(".") and is_image(f):
                         paths.append(os.path.join(root, f))
         else:
-            paths = [p for p in self.main.all_paths_in_folder()]
+            paths = [p for p in self.main.all_paths_in_folder() if is_image(p)]
         too_many = len(paths) > self.MAX_FILES
         paths = paths[:self.MAX_FILES]
         self.gen += 1
@@ -2616,7 +3219,12 @@ class SimilarWindow(QMainWindow):
             title = QLabel(f"<b>グループ {gi}</b>　{len(g)} 枚　"
                            + ("<span style='color:#c0392b'>まったく同じファイル</span>" if same
                               else "よく似た写真"))
-            v.addWidget(title)
+            trow = QHBoxLayout()
+            trow.addWidget(title)
+            cmp_btn = QPushButton("2枚並べて見比べる")
+            trow.addWidget(cmp_btn)
+            trow.addStretch(1)
+            v.addLayout(trow)
             lw = QListWidget()
             lw.setViewMode(QListView.IconMode)
             lw.setFlow(QListView.LeftToRight)
@@ -2641,6 +3249,15 @@ class SimilarWindow(QMainWindow):
                 it.setSizeHint(QSize(190, 220))
                 lw.addItem(it)
             lw.itemChanged.connect(lambda *_: self._update_summary())
+
+            def compare(_=False, lw=lw):
+                ps = [lw.item(k).data(PATH_ROLE) for k in range(lw.count())]
+                keep = [lw.item(k).data(PATH_ROLE) for k in range(lw.count())
+                        if lw.item(k).checkState() == Qt.Unchecked]
+                a = keep[0] if keep else ps[0]
+                b = next(p for p in ps if p != a)
+                self.main.open_compare(a, b)
+            cmp_btn.clicked.connect(compare)
             lw.itemDoubleClicked.connect(
                 lambda it, lw=lw: self.main.open_viewer_paths(
                     [lw.item(k).data(PATH_ROLE) for k in range(lw.count())], lw.row(it)))
@@ -2724,6 +3341,23 @@ class ThumbDelegate(QStyledItemDelegate):
         if not index.data(HEADER_ROLE):
             super().paint(p, option, index)
             path = index.data(PATH_ROLE)
+            if path and is_video(path):
+                p.save()
+                p.setRenderHint(QPainter.Antialiasing)
+                s = self.main.thumb_size
+                c = QPoint(option.rect.center().x(), option.rect.top() + 4 + s // 2)
+                r = QRect(0, 0, 40, 40)
+                r.moveCenter(c)
+                p.setPen(QPen(QColor(255, 255, 255, 220), 2))
+                p.setBrush(QColor(0, 0, 0, 130))
+                p.drawEllipse(r)
+                tri = QPainterPath()
+                tri.moveTo(c.x() - 6, c.y() - 10)
+                tri.lineTo(c.x() - 6, c.y() + 10)
+                tri.lineTo(c.x() + 11, c.y())
+                tri.closeSubpath()
+                p.fillPath(tri, QColor(255, 255, 255))
+                p.restore()
             if FAV is not None and path and FAV.has(path):
                 p.save()
                 p.setRenderHint(QPainter.Antialiasing)
@@ -2810,6 +3444,7 @@ class MainWindow(QMainWindow):
         self.fav_only = False
         self.map_filter = None      # 地図に見えている写真だけ出すときの一覧
         self.similar_win = None
+        self.compare_win = None
         global FAV
         if FAV is None:
             FAV = Favorites()
@@ -2955,6 +3590,12 @@ class MainWindow(QMainWindow):
                             theme_icon(["document-export", "document-send", "mail-send"], S.SP_DialogSaveButton), True)
         self.a_similar = act("似た写真・重複を探す…", ["Ctrl+Shift+F"], self.open_similar,
                              theme_icon(["edit-find", "system-search"], S.SP_FileDialogContentsView))
+        self.a_compare = act("2枚並べて見比べる", ["Ctrl+K"], self.compare_selected,
+                             theme_icon(["view-dual", "view-split-left-right", "object-columns"],
+                                        S.SP_FileDialogDetailedView), True)
+        self.a_tsumugi = act("つむぎ窓で動画にする…", [], self.send_to_tsumugi,
+                             theme_icon(["tsumugi-mado", "video-x-generic", "applications-multimedia"],
+                                        S.SP_MediaPlay), True)
         self.a_map = act("地図で見る", ["Ctrl+G"], self.open_map,
                          theme_icon(["mark-location", "find-location", "applications-geography",
                                      "internet-web-browser"], S.SP_DriveNetIcon))
@@ -3047,7 +3688,10 @@ class MainWindow(QMainWindow):
         m = mb.addMenu("ツール(&T)")
         m.addAction(self.a_map)
         m.addAction(self.a_similar)
+        m.addAction(self.a_compare)
         m.addAction(self.a_export)
+        m.addSeparator()
+        m.addAction(self.a_tsumugi)
         m = mb.addMenu("ヘルプ(&H)")
         m.addAction(act("キー操作の一覧", ["F1"], self.show_keys))
         m.addAction(act(f"{APP_NAME}について", [], self.show_about))
@@ -3117,7 +3761,7 @@ class MainWindow(QMainWindow):
                     try:
                         if not e.is_file() or e.name.startswith("."):
                             continue
-                        if is_image(e.name):
+                        if is_media(e.name):
                             st = e.stat()
                             entries.append((e.name, st.st_size, st.st_mtime))
                         elif os.path.splitext(e.name)[1].lower() in (".heic", ".heif"):
@@ -3306,7 +3950,11 @@ class MainWindow(QMainWindow):
         it = self.items.get(path)
         if it is None:
             return
-        if img.isNull():
+        if img.isNull() and is_video(path):
+            it.setIcon(theme_icon(["video-x-generic", "applications-multimedia"], QStyle.SP_MediaPlay))
+            if not FFMPEG:
+                it.setToolTip(f"{it.text()}\n（動画のサムネイルを出すには ffmpeg を入れてください）")
+        elif img.isNull():
             it.setIcon(QApplication.style().standardIcon(QStyle.SP_MessageBoxWarning))
             it.setToolTip(f"{it.text()}\n（読み込めませんでした）")
         else:
@@ -3720,6 +4368,62 @@ class MainWindow(QMainWindow):
         if open_btn is not None and box.clickedButton() is open_btn:
             QDesktopServices.openUrl(QUrl.fromLocalFile(dest))
 
+    # --- 見比べる ---
+    def compare_selected(self):
+        sel = [p for p in self.selected_paths() if is_image(p)]
+        if len(sel) == 1:      # 1枚だけなら、次の写真と比べる
+            allp = [p for p in self.all_paths() if is_image(p)]
+            i = allp.index(sel[0])
+            if i + 1 < len(allp):
+                sel.append(allp[i + 1])
+            elif i > 0:
+                sel.insert(0, allp[i - 1])
+        if len(sel) != 2:
+            QMessageBox.information(self, "2枚並べて見比べる",
+                                    "見比べる写真を2枚選んでください（Ctrl を押しながらクリック）。")
+            return
+        self.open_compare(sel[0], sel[1])
+
+    def open_compare(self, a, b):
+        if self.compare_win is None:
+            self.compare_win = CompareWindow(self)
+            self.compare_win.setWindowIcon(self.windowIcon())
+        self.compare_win.show()
+        self.compare_win.raise_()
+        self.compare_win.activateWindow()
+        self.compare_win.set_pair(a, b)
+
+    # --- つむぎ窓と連携 ---
+    def send_to_tsumugi(self):
+        sel = self.selected_paths()
+        paths = [p for p in sel if is_image(p)]
+        if not paths:
+            QMessageBox.information(self, "つむぎ窓で動画にする",
+                                    "動画にしたい写真を選んでください。\n全部なら Ctrl+A で全部選べます。")
+            return
+        exe = find_tsumugi()
+        if not exe:
+            box = QMessageBox(QMessageBox.Information, "つむぎ窓が見つかりません",
+                              "写真からスライドショー動画を作る「つむぎ窓」が入っていないようです。\n"
+                              "GitHub から DEB を入れると、ここから写真を渡せるようになります。", parent=self)
+            dl = box.addButton("つむぎ窓のページを開く", QMessageBox.ActionRole)
+            box.addButton(QMessageBox.Close)
+            box.exec()
+            if box.clickedButton() is dl:
+                QDesktopServices.openUrl(QUrl("https://github.com/kenjiiida-commits/TsumugiMado/releases"))
+            return
+        try:
+            subprocess.Popen([exe] + paths, start_new_session=True,
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        except OSError as e:
+            QMessageBox.warning(self, "つむぎ窓で動画にする", f"つむぎ窓を起動できませんでした：\n{e}")
+            return
+        skipped = len(sel) - len(paths)
+        msg = f"{len(paths)} 枚の写真をつむぎ窓に渡しました"
+        if skipped:
+            msg += f"（動画 {skipped} 本は渡していません）"
+        self.statusBar().showMessage(msg, 6000)
+
     def open_similar(self):
         if not self.folder:
             return
@@ -3741,8 +4445,9 @@ class MainWindow(QMainWindow):
             return
         self._hover_cancel()
         m = QMenu(self)
-        for a in (self.a_view, self.a_slide, None, self.a_fav, None, self.a_rotr, self.a_rotl, None,
-                  self.a_export, None, self.a_rename, self.a_copy, self.a_move, self.a_trash):
+        for a in (self.a_view, self.a_slide, self.a_compare, None, self.a_fav, None, self.a_rotr,
+                  self.a_rotl, None, self.a_export, self.a_tsumugi, None, self.a_rename, self.a_copy,
+                  self.a_move, self.a_trash):
             m.addSeparator() if a is None else m.addAction(a)
         m.exec(self.list.viewport().mapToGlobal(pos))
 
@@ -3865,9 +4570,12 @@ class MainWindow(QMainWindow):
             "  Ctrl+D / * … お気に入り（★）を付ける・外す　　Ctrl+Shift+D … ★だけ表示\n"
             "  Ctrl+E … 位置情報を消して書き出す（SNS・メール用のコピーを作る）\n"
             "  Ctrl+Shift+F … 似た写真・重複写真を探す\n"
+            "  Ctrl+K … 2枚並べて見比べる（1枚だけ選んだときは次の写真と）\n"
+            "  右クリック → つむぎ窓で動画にする … 選んだ写真をつむぎ窓に渡す\n"
             "  マウスを乗せる … サムネイルが大きくなる（表示メニューで切替）\n\n"
             "【大きく表示の画面】\n"
-            "  → / Space / PageDown … 次へ\n"
+            "  → / Space / PageDown … 次へ（動画のときの Space は再生・一時停止）\n"
+            "  Enter … 動画を別のプレイヤーで開く\n"
             "  ← / Backspace / PageUp … 前へ\n"
             "  Home / End … 最初 / 最後\n"
             "  マウスホイール / + / - … 拡大・縮小\n"
@@ -3923,6 +4631,8 @@ class MainWindow(QMainWindow):
             self.map_win.close()
         if self.similar_win:
             self.similar_win.close()
+        if self.compare_win:
+            self.compare_win.close()
         super().closeEvent(e)
 
 
