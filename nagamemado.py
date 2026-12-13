@@ -20,6 +20,7 @@ import hashlib
 import threading
 import urllib.parse
 import json
+import sqlite3
 import sys
 import shutil
 import subprocess
@@ -64,7 +65,7 @@ except Exception:  # Pillow が無くても動くようにする
 
 APP_NAME = "ながめ窓"
 APP_ID = "nagamemado"
-VERSION = "0.7.0"
+VERSION = "0.8.0"
 
 PATH_ROLE = Qt.UserRole + 1
 SIZE_ROLE = Qt.UserRole + 2
@@ -657,8 +658,98 @@ def _exif_dict(ex):
     return {"base": base, "exif": sub, "gps": gps}
 
 
+# ----------------------------------------------------------------------
+# 撮影日時・位置情報・地名を覚えておく（~/.cache/nagamemado/meta.sqlite）
+#   大きなフォルダでも、2回目からは写真を読み直さずにすむ
+# ----------------------------------------------------------------------
+class MetaCache:
+    def __init__(self):
+        base = os.environ.get("XDG_CACHE_HOME") or os.path.expanduser("~/.cache")
+        self.file = os.path.join(base, "nagamemado", "meta.sqlite")
+        self.lock = threading.Lock()
+        self.mem, self.dirty = {}, set()
+        self.places, self.dirty_places = {}, set()
+        self.db = None
+        try:
+            os.makedirs(os.path.dirname(self.file), exist_ok=True)
+            self.db = sqlite3.connect(self.file, check_same_thread=False, timeout=5)
+            self.db.execute("CREATE TABLE IF NOT EXISTS meta(path TEXT PRIMARY KEY, mtime REAL, "
+                            "size INTEGER, taken TEXT, gps TEXT)")
+            self.db.execute("CREATE TABLE IF NOT EXISTS place(key TEXT PRIMARY KEY, name TEXT)")
+            for path, mtime, size, taken, gps in self.db.execute(
+                    "SELECT path, mtime, size, taken, gps FROM meta"):
+                self.mem[path] = {"mtime": mtime, "size": size, "taken": taken, "gps": gps}
+            for key, name in self.db.execute("SELECT key, name FROM place"):
+                self.places[key] = name
+        except Exception:
+            self.db = None
+
+    def get(self, path, st):
+        e = self.mem.get(path)
+        if e and e["mtime"] == st.st_mtime and e["size"] == st.st_size:
+            return e
+        return None
+
+    def put(self, path, st, **kw):
+        with self.lock:
+            e = self.mem.get(path)
+            if not e or e["mtime"] != st.st_mtime or e["size"] != st.st_size:
+                e = {"mtime": st.st_mtime, "size": st.st_size, "taken": None, "gps": None}
+            e.update(kw)
+            self.mem[path] = e
+            self.dirty.add(path)
+
+    @staticmethod
+    def place_key(lat, lon):
+        return f"{lat:.4f},{lon:.4f}"
+
+    def get_place(self, lat, lon):
+        return self.places.get(self.place_key(lat, lon))
+
+    def put_place(self, lat, lon, name):
+        with self.lock:
+            k = self.place_key(lat, lon)
+            self.places[k] = name
+            self.dirty_places.add(k)
+
+    def flush(self):
+        if self.db is None:
+            return
+        with self.lock:
+            rows = [(p, self.mem[p]["mtime"], self.mem[p]["size"], self.mem[p]["taken"], self.mem[p]["gps"])
+                    for p in self.dirty if p in self.mem]
+            prow = [(k, self.places[k]) for k in self.dirty_places]
+            self.dirty.clear()
+            self.dirty_places.clear()
+            if not rows and not prow:
+                return
+            try:
+                self.db.executemany("INSERT OR REPLACE INTO meta VALUES (?, ?, ?, ?, ?)", rows)
+                self.db.executemany("INSERT OR REPLACE INTO place VALUES (?, ?)", prow)
+                self.db.commit()
+            except Exception:
+                pass
+
+
+META = None   # 起動時に作る
+
+
 def read_taken(path):
-    """撮影日時 'YYYY:MM:DD HH:MM:SS'（無ければ空文字）"""
+    """撮影日時 'YYYY:MM:DD HH:MM:SS'（無ければ空文字）。覚えていればそれを使う"""
+    try:
+        st = os.stat(path)
+    except OSError:
+        return ""
+    e = META.get(path, st) if META else None
+    if e and e["taken"] is not None:
+        return e["taken"]
+    t = _read_taken_raw(path)
+    if META:
+        META.put(path, st, taken=t)
+    return t
+
+
+def _read_taken_raw(path):
     if is_video(path):
         return video_meta(path).get("taken", "")
     d = get_exif(path)
@@ -811,7 +902,8 @@ def basic_info(path):
     return rows
 
 
-def info_html(path):
+def info_html(path, place=None):
+    """place：地名（None＝まだ分からない／調べている、""＝地名なし）"""
     if not path:
         return "<p style='color:gray'>写真を選ぶと、ここに情報が出ます。</p>"
     esc = lambda s: (str(s).replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;"))
@@ -827,6 +919,11 @@ def info_html(path):
         out.append("<table>")
         for k, v in rows:
             out.append(f"<tr><td class='k'>{esc(k)}</td><td>{esc(v)}</td></tr>")
+            if k == "撮影場所" and pos:
+                if place:
+                    out.append(f"<tr><td class='k'>地名</td><td><b>{esc(place)}</b></td></tr>")
+                elif place is None:
+                    out.append("<tr><td class='k'>地名</td><td style='color:gray'>調べています…</td></tr>")
         out.append("</table>")
         if pos:
             lat, lon = pos
@@ -1046,7 +1143,7 @@ def export_clean(src, dest, mode="gps", max_side=0):
         except OSError:
             pass
         return False, dest, f"書き出せませんでした：{e}"
-    if read_gps(dest) is not None:     # 念のため確かめる
+    if _read_gps_raw(dest) is not None:     # 念のため、書き出したファイルそのものを確かめる
         try:
             os.remove(dest)
         except OSError:
@@ -1944,7 +2041,28 @@ class HoverPopup(QLabel):
 # 地図で見る：位置情報の読み取り
 # ----------------------------------------------------------------------
 def read_gps(path):
-    """(緯度, 経度, 撮影日時文字列) を返す。位置情報が無ければ None"""
+    """(緯度, 経度, 撮影日時文字列) を返す。位置情報が無ければ None。覚えていればそれを使う"""
+    try:
+        st = os.stat(path)
+    except OSError:
+        return None
+    e = META.get(path, st) if META else None
+    if e and e["gps"] is not None:
+        if e["gps"] == "-":
+            return None
+        lat, lon = (float(v) for v in e["gps"].split(","))
+        return lat, lon, e["taken"] or ""
+    r = _read_gps_raw(path)
+    if META:
+        if r:
+            t = r[2] if re.match(r"^\d{4}:\d{2}:\d{2}", r[2] or "") else ""
+            META.put(path, st, gps=f"{r[0]:.7f},{r[1]:.7f}", taken=t)
+        else:
+            META.put(path, st, gps="-")
+    return r
+
+
+def _read_gps_raw(path):
     if is_video(path):
         m = video_meta(path)
         return (m["lat"], m["lon"], m.get("taken", "")) if "lat" in m else None
@@ -1975,6 +2093,34 @@ def pretty_date(dt):
         return ""
 
 
+def route_to_gpx(points, name):
+    """撮影順の写真 [(path, lat, lon, 'YYYY:MM:DD HH:MM:SS')] を GPX の文字列にする（日ごとに区切る）"""
+    from xml.sax.saxutils import escape, quoteattr
+    now = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    out = ['<?xml version="1.0" encoding="UTF-8"?>',
+           '<gpx version="1.1" creator="Nagamemado" xmlns="http://www.topografix.com/GPX/1/1">',
+           f"  <metadata><name>{escape(name)}</name><time>{now}</time></metadata>",
+           f"  <trk><name>{escape(name)}</name>"]
+    day = None
+    for path, lat, lon, dt in points:
+        try:
+            local = datetime.datetime.strptime(dt, "%Y:%m:%d %H:%M:%S")
+            utc = local.astimezone(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        except ValueError:
+            continue
+        if dt[:10] != day:
+            if day is not None:
+                out.append("    </trkseg>")
+            out.append("    <trkseg>")
+            day = dt[:10]
+        out.append(f'      <trkpt lat="{lat:.7f}" lon="{lon:.7f}"><time>{utc}</time>'
+                   f"<name>{escape(os.path.basename(path))}</name></trkpt>")
+    if day is not None:
+        out.append("    </trkseg>")
+    out += ["  </trk>", "</gpx>", ""]
+    return "\n".join(out)
+
+
 class GpsSignals(QObject):
     found = Signal(int, list, int)   # 世代, [(path, lat, lon, 日時)], 読んだ枚数
     done = Signal(int, int)
@@ -1999,6 +2145,8 @@ class GpsScanTask(QRunnable):
                     self.signals.found.emit(self.gen, batch, i)
                     batch = []
             self.signals.found.emit(self.gen, batch, len(self.paths))
+            if META:
+                META.flush()
             self.signals.done.emit(self.gen, len(self.paths))
         except RuntimeError:
             pass  # アプリ終了中
@@ -2820,6 +2968,11 @@ class MapWindow(QMainWindow):
         self.route_check.toggled.connect(self._on_route)
         tb.addWidget(self.route_check)
         tb.addSeparator()
+        a = QAction(theme_icon(["document-save-as", "document-save"], S.SP_DialogSaveButton),
+                    "ルートをGPXで保存", self)
+        a.triggered.connect(self.save_gpx)
+        tb.addAction(a)
+        tb.addSeparator()
         self.filter_check = QCheckBox("地図に見えている写真だけ一覧に出す")
         self.filter_check.toggled.connect(self._on_filter)
         tb.addWidget(self.filter_check)
@@ -2841,6 +2994,28 @@ class MapWindow(QMainWindow):
         geo = self.settings.value("map_geometry")
         if geo is not None:
             self.restoreGeometry(geo)
+
+    def save_gpx(self):
+        pts = self.view._route_points()
+        if len(pts) < 2:
+            QMessageBox.information(self, "ルートをGPXで保存",
+                                    "撮影日時と位置情報のある写真が2枚以上ないと、ルートを作れません。")
+            return
+        name = os.path.basename(self.folder.rstrip("/")) or "route"
+        default = os.path.join(self.folder, f"{name}_ルート.gpx")
+        fn, _ = QFileDialog.getSaveFileName(self, "ルートをGPXで保存", default, "GPX ファイル (*.gpx)")
+        if not fn:
+            return
+        if not fn.lower().endswith(".gpx"):
+            fn += ".gpx"
+        try:
+            with open(fn, "w", encoding="utf-8") as f:
+                f.write(route_to_gpx(pts, name))
+        except OSError as e:
+            QMessageBox.warning(self, "ルートをGPXで保存", f"保存できませんでした：\n{e}")
+            return
+        days = len({t[3][:10] for t in pts})
+        self.statusBar().showMessage(f"{len(pts)} 地点・{days} 日分のルートを {os.path.basename(fn)} に保存しました", 8000)
 
     def _on_route(self, on):
         self.settings.setValue("map_route", on)
@@ -3318,6 +3493,199 @@ class TiltShiftDialog(QDialog):
 
 
 # ----------------------------------------------------------------------
+# 何枚かを1枚にまとめて書き出す（L判・2L判・はがき・A4）
+# ----------------------------------------------------------------------
+PAPERS = [("L判（89×127mm）", 89, 127), ("2L判（127×178mm）", 127, 178),
+          ("はがき（100×148mm）", 100, 148), ("A4（210×297mm）", 210, 297)]
+SHEET_DPI = 300
+SHEET_MAX = 12
+
+
+def choose_grid(n, pw, ph, aspect):
+    """n 枚を pw×ph の紙に並べるときの (列, 行) と、そのよさ（小さいほどよい）"""
+    best = None
+    for c in range(1, n + 1):
+        r = math.ceil(n / c)
+        if (c - 1) * r >= n:          # 1列減らしても入るなら無駄
+            continue
+        cell = (pw / c) / (ph / r)
+        score = (c * r - n) * 0.6 + abs(math.log(cell / aspect))
+        if best is None or score < best[2]:
+            best = (c, r, score)
+    return best
+
+
+def render_sheet(images, dates, opt, scale=1.0):
+    """QImage を並べた1枚の QImage を作る。opt: paper, orient, fill, gap, date, bg"""
+    _name, mw, mh = PAPERS[opt["paper"]]
+    n = len(images)
+    aspect = sum(i.width() / max(1, i.height()) for i in images) / max(1, n)
+    cands = []
+    for w_mm, h_mm in ((mw, mh), (mh, mw)):
+        if opt["orient"] == "縦" and w_mm > h_mm or opt["orient"] == "横" and w_mm < h_mm:
+            continue
+        g = choose_grid(n, w_mm, h_mm, aspect)
+        cands.append((g[2], w_mm, h_mm, g[0], g[1]))
+    _s, w_mm, h_mm, cols, rows = min(cands)
+    px = SHEET_DPI / 25.4 * scale
+    W, H = int(w_mm * px), int(h_mm * px)
+    gap = opt["gap"] * px
+    sheet = QImage(W, H, QImage.Format_RGB32)
+    sheet.fill(QColor(opt["bg"]))
+    p = QPainter(sheet)
+    p.setRenderHint(QPainter.SmoothPixmapTransform)
+    p.setRenderHint(QPainter.Antialiasing)
+    cw, ch = (W - gap * (cols + 1)) / cols, (H - gap * (rows + 1)) / rows
+    font = QFont()
+    font.setPixelSize(max(8, int(min(cw, ch) * 0.06)))
+    font.setBold(True)
+    p.setFont(font)
+    for i, img in enumerate(images):
+        r, c = divmod(i, cols)
+        # 最後の行が余るときは真ん中に寄せる
+        in_row = n - r * cols if r == rows - 1 else cols
+        off = (cols - in_row) * (cw + gap) / 2
+        cell = QRectF(gap + c * (cw + gap) + off, gap + r * (ch + gap), cw, ch)
+        iw, ih = img.width(), img.height()
+        if opt["fill"]:          # 切り抜いて枠いっぱい
+            k = max(cw / iw, ch / ih)
+            sw, sh = cw / k, ch / k
+            src = QRectF((iw - sw) / 2, (ih - sh) / 2, sw, sh)
+            p.drawImage(cell, img, src)
+            shown = cell
+        else:                    # 写真全体を入れる
+            k = min(cw / iw, ch / ih)
+            shown = QRectF(0, 0, iw * k, ih * k)
+            shown.moveCenter(cell.center())
+            p.drawImage(shown, img, QRectF(0, 0, iw, ih))
+        if opt["date"] and dates[i]:
+            m = font.pixelSize() * 0.5
+            tr = shown.adjusted(m, m, -m, -m)
+            path = QPainterPath()
+            fm = p.fontMetrics()
+            x = tr.right() - fm.horizontalAdvance(dates[i])
+            y = tr.bottom() - fm.descent()
+            path.addText(QPointF(x, y), font, dates[i])
+            p.strokePath(path, QPen(QColor(0, 0, 0, 170), max(2, font.pixelSize() / 7)))
+            p.fillPath(path, QColor(255, 190, 60))
+    p.end()
+    return sheet, (w_mm, h_mm, cols, rows)
+
+
+class SheetDialog(QDialog):
+    def __init__(self, main, paths):
+        super().__init__(main)
+        self.main = main
+        self.paths = paths[:SHEET_MAX]
+        self.setWindowTitle(f"{len(self.paths)} 枚を1枚にまとめる")
+        self.resize(1150, 760)
+        st = main.settings
+        self.small, self.dates = [], []
+        for pth in self.paths:
+            img, _e = load_image(pth)
+            if img.isNull():
+                continue
+            self.small.append(img.scaled(700, 700, Qt.KeepAspectRatio, Qt.SmoothTransformation))
+            t = read_taken(pth)
+            self.dates.append(f"{t[0:4]}/{t[5:7]}/{t[8:10]}" if t else "")
+        if not self.small:
+            raise ValueError("写真を開けませんでした")
+
+        lay = QHBoxLayout(self)
+        self.preview = QLabel()
+        self.preview.setAlignment(Qt.AlignCenter)
+        self.preview.setStyleSheet("QLabel{background:#3a3a3a}")
+        self.preview.setMinimumSize(560, 520)
+        lay.addWidget(self.preview, 1)
+        right = QVBoxLayout()
+
+        def combo(label, items, key, default):
+            right.addWidget(QLabel(label))
+            cb = QComboBox()
+            cb.addItems(items)
+            cb.setCurrentIndex(int(st.value(key, default)))
+            cb.currentIndexChanged.connect(lambda i: (st.setValue(key, i), self._render()))
+            right.addWidget(cb)
+            return cb
+        self.c_paper = combo("用紙", [t for t, _w, _h in PAPERS], "sheet_paper", 0)
+        self.c_orient = combo("向き", ["おまかせ", "縦", "横"], "sheet_orient", 0)
+        self.c_fill = combo("並べ方", ["切り抜いて枠いっぱい", "写真全体を入れる（余白あり）"], "sheet_fill", 0)
+        self.c_gap = combo("すき間", ["なし", "細い（1mm）", "ふつう（3mm）", "広い（6mm）"], "sheet_gap", 2)
+        self.c_bg = combo("背景の色", ["白", "黒"], "sheet_bg", 0)
+        self.c_date = QCheckBox("撮影日を入れる")
+        self.c_date.setChecked(st.value("sheet_date", True, type=bool))
+        self.c_date.toggled.connect(lambda on: (st.setValue("sheet_date", on), self._render()))
+        right.addWidget(self.c_date)
+        self.info = QLabel()
+        self.info.setWordWrap(True)
+        self.info.setStyleSheet("color:#666")
+        right.addWidget(self.info)
+        right.addStretch(1)
+        save = QPushButton(theme_icon(["document-save"], QStyle.SP_DialogSaveButton), "保存（300dpi の JPEG）")
+        save.setDefault(True)
+        save.clicked.connect(self.save)
+        right.addWidget(save)
+        close = QPushButton("閉じる")
+        close.clicked.connect(self.reject)
+        right.addWidget(close)
+        lay.addLayout(right)
+        if len(paths) > SHEET_MAX:
+            self.info.setText(f"1枚にまとめられるのは {SHEET_MAX} 枚までなので、最初の {SHEET_MAX} 枚を使います。")
+        QTimer.singleShot(0, self._render)
+
+    def opt(self):
+        return {"paper": self.c_paper.currentIndex(),
+                "orient": ["自動", "縦", "横"][self.c_orient.currentIndex()],
+                "fill": self.c_fill.currentIndex() == 0,
+                "gap": [0, 1, 3, 6][self.c_gap.currentIndex()],
+                "date": self.c_date.isChecked(),
+                "bg": ["white", "black"][self.c_bg.currentIndex()]}
+
+    def _render(self):
+        sheet, (w_mm, h_mm, cols, rows) = render_sheet(self.small, self.dates, self.opt(), scale=0.35)
+        pm = QPixmap.fromImage(sheet).scaled(self.preview.size() * 0.95, Qt.KeepAspectRatio,
+                                             Qt.SmoothTransformation)
+        self.preview.setPixmap(pm)
+        note = f"{w_mm}×{h_mm}mm に {cols}列×{rows}行で並べます。"
+        if len(self.paths) > SHEET_MAX:
+            note += f"\n（最初の {SHEET_MAX} 枚を使います）"
+        self.info.setText(note + "\nコンビニのプリントでは、同じ用紙の大きさを選んで印刷してください。")
+
+    def resizeEvent(self, e):
+        super().resizeEvent(e)
+        QTimer.singleShot(0, self._render)
+
+    def save(self):
+        QApplication.setOverrideCursor(Qt.WaitCursor)
+        try:
+            opt = self.opt()
+            _n, mw, mh = PAPERS[opt["paper"]]
+            # 保存用：コマの大きさに合わせて写真を読み直す（大きすぎる写真はほどよく縮める）
+            cell_px = int(max(mw, mh) / 25.4 * SHEET_DPI)
+            imgs = []
+            for pth in self.paths:
+                img, _e = load_image(pth)
+                if not img.isNull():
+                    imgs.append(img.scaled(cell_px, cell_px, Qt.KeepAspectRatio, Qt.SmoothTransformation)
+                                if max(img.width(), img.height()) > cell_px else img)
+            sheet, _info = render_sheet(imgs, self.dates, opt, scale=1.0)
+            dpm = int(SHEET_DPI / 0.0254)
+            sheet.setDotsPerMeterX(dpm)
+            sheet.setDotsPerMeterY(dpm)
+            folder = os.path.dirname(self.paths[0])
+            name = datetime.datetime.now().strftime("まとめ_%Y%m%d-%H%M%S.jpg")
+            target = unique_path(folder, name)
+            ok = sheet.save(target, "JPEG", 95)
+        finally:
+            QApplication.restoreOverrideCursor()
+        if not ok:
+            QMessageBox.warning(self, "保存", "保存できませんでした。")
+            return
+        self.main.after_tilt_saved(target)
+        QMessageBox.information(self, "保存", f"「{os.path.basename(target)}」として保存しました。")
+
+
+# ----------------------------------------------------------------------
 # 位置情報を消して書き出す：設定の小窓
 # ----------------------------------------------------------------------
 class ExportDialog(QDialog):
@@ -3781,6 +4149,8 @@ class DateScanTask(QRunnable):
             if self.cancelled:
                 return
             res[path] = (mtime, read_taken(path))
+        if META:
+            META.flush()
         try:
             self.signals.done.emit(self.gen, res)
         except RuntimeError:
@@ -3788,6 +4158,125 @@ class DateScanTask(QRunnable):
 
 
 SORT_MODES = [("name", "名前"), ("taken", "撮影日時"), ("mtime", "更新日時"), ("size", "サイズ")]
+
+
+# ----------------------------------------------------------------------
+# 撮影場所を地名にする（国土地理院の住所検索を使う）
+# ----------------------------------------------------------------------
+GSI_REVERSE = "https://mreversegeocoder.gsi.go.jp/reverse-geocoder/LonLatToAddress"
+GSI_MUNI = "https://maps.gsi.go.jp/js/muni.js"
+
+
+class PlaceLookup(QObject):
+    found = Signal(float, float, str)     # 緯度, 経度, 地名（無ければ ""）
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.nam = QNetworkAccessManager(self)
+        base = os.environ.get("XDG_CACHE_HOME") or os.path.expanduser("~/.cache")
+        self.muni_file = os.path.join(base, "nagamemado", "muni.js")
+        self.muni = None
+        self._muni_loading = False
+        self._waiting = []          # 市区町村の表を待っている (lat, lon, muniCd, 町名)
+        self._asking = set()
+        self._load_muni_file()
+
+    def _load_muni_file(self):
+        try:
+            with open(self.muni_file, encoding="utf-8") as f:
+                self._parse_muni(f.read())
+        except OSError:
+            pass
+
+    def _parse_muni(self, text):
+        table = {}
+        for key, val in re.findall(r'MUNI_ARRAY\["(\d+)"\]\s*=\s*\'([^\']*)\'', text):
+            parts = val.split(",")
+            if len(parts) >= 4:
+                table[str(int(key))] = parts[1] + parts[3].replace("　", "").replace(" ", "")
+        if table:
+            self.muni = table
+
+    def _request(self, url):
+        req = QNetworkRequest(QUrl(url))
+        req.setRawHeader(b"User-Agent", f"Nagamemado/{VERSION}".encode())
+        req.setTransferTimeout(15000)
+        return self.nam.get(req)
+
+    def lookup(self, lat, lon):
+        """地名を返す。覚えていなければ調べ始めて None を返す（分かったら found で知らせる）"""
+        cached = META.get_place(lat, lon) if META else None
+        if cached is not None:
+            return cached
+        key = MetaCache.place_key(lat, lon)
+        if key not in self._asking:
+            self._asking.add(key)
+            r = self._request(f"{GSI_REVERSE}?lat={lat:.6f}&lon={lon:.6f}")
+            r.finished.connect(lambda r=r, lat=lat, lon=lon, key=key: self._on_reverse(r, lat, lon, key))
+        return None
+
+    def _on_reverse(self, reply, lat, lon, key):
+        self._asking.discard(key)
+        ok = reply.error() == QNetworkReply.NoError
+        data = bytes(reply.readAll())
+        reply.deleteLater()
+        if not ok:
+            return                      # つながらないときは覚えずに、次の機会に聞き直す
+        try:
+            res = json.loads(data.decode("utf-8") or "{}").get("results") or {}
+        except ValueError:
+            res = {}
+        code = res.get("muniCd") or ""
+        town = (res.get("lv01Nm") or "").strip()
+        if town in ("-", "－", "−"):
+            town = ""
+        if not code:
+            self._done(lat, lon, "")      # 日本の外や海の上
+            return
+        self._waiting.append((lat, lon, code, town))
+        if self.muni is None:
+            self._fetch_muni()
+        else:
+            self._resolve()
+
+    def _fetch_muni(self):
+        if self._muni_loading:
+            return
+        self._muni_loading = True
+        r = self._request(GSI_MUNI)
+        r.finished.connect(lambda r=r: self._on_muni(r))
+
+    def _on_muni(self, reply):
+        self._muni_loading = False
+        if reply.error() == QNetworkReply.NoError:
+            text = bytes(reply.readAll()).decode("utf-8", "ignore")
+            self._parse_muni(text)
+            if self.muni:
+                try:
+                    os.makedirs(os.path.dirname(self.muni_file), exist_ok=True)
+                    with open(self.muni_file, "w", encoding="utf-8") as f:
+                        f.write(text)
+                except OSError:
+                    pass
+        reply.deleteLater()
+        self._resolve()
+
+    def _resolve(self):
+        if self.muni is None:
+            self._waiting.clear()
+            return
+        waiting, self._waiting = self._waiting, []
+        for lat, lon, code, town in waiting:
+            try:
+                city = self.muni.get(str(int(code)), "")
+            except ValueError:
+                city = ""
+            self._done(lat, lon, city + town)
+
+    def _done(self, lat, lon, name):
+        if META:
+            META.put_place(lat, lon, name)
+        self.found.emit(lat, lon, name)
 
 
 # ----------------------------------------------------------------------
@@ -3824,9 +4313,15 @@ class MainWindow(QMainWindow):
         self.map_filter = None      # 地図に見えている写真だけ出すときの一覧
         self.similar_win = None
         self.compare_win = None
-        global FAV
+        global FAV, META
         if FAV is None:
             FAV = Favorites()
+        if META is None:
+            META = MetaCache()
+        self._meta_timer = QTimer(self, interval=10000, timeout=lambda: META.flush())
+        self._meta_timer.start()
+        self.places = PlaceLookup(self)
+        self.places.found.connect(lambda *_: self._sel_timer.start())
         global THUMB_CACHE_ON
         THUMB_CACHE_ON = self.settings.value("thumb_cache", True, type=bool)
         # マウスを乗せたときの拡大表示
@@ -3975,6 +4470,8 @@ class MainWindow(QMainWindow):
         self.a_tilt = act("ミニチュア風に加工（チルトシフト）…", ["Ctrl+T"], self.tilt_selected,
                           theme_icon(["image-x-generic", "applications-graphics"], S.SP_FileDialogContentsView),
                           True)
+        self.a_sheet = act("何枚かを1枚にまとめる（L判・A4など）…", ["Ctrl+Shift+P"], self.make_sheet,
+                           theme_icon(["document-print", "view-grid"], S.SP_FileDialogListView), True)
         self.a_tsumugi = act("つむぎ窓で動画にする…", [], self.send_to_tsumugi,
                              theme_icon(["tsumugi-mado", "video-x-generic", "applications-multimedia"],
                                         S.SP_MediaPlay), True)
@@ -4072,6 +4569,7 @@ class MainWindow(QMainWindow):
         m.addAction(self.a_similar)
         m.addAction(self.a_compare)
         m.addAction(self.a_tilt)
+        m.addAction(self.a_sheet)
         m.addAction(self.a_export)
         m.addSeparator()
         m.addAction(self.a_tsumugi)
@@ -4500,7 +4998,11 @@ class MainWindow(QMainWindow):
             return
         if len(paths) == 1:
             p = paths[0]
-            self.info.setHtml(info_html(p))
+            place = None
+            g = read_gps(p)
+            if g:
+                place = self.places.lookup(g[0], g[1])
+            self.info.setHtml(info_html(p, place))
             it = self.items.get(p)
             size = it.data(SIZE_ROLE) if it else 0
             self.status.setText(f"{total} 枚の写真{sfx}　｜　{os.path.basename(p)}（{human_size(size)}）")
@@ -4798,6 +5300,20 @@ class MainWindow(QMainWindow):
         if os.path.dirname(target) == self.folder:
             self.load_folder(self.folder, select=target)
 
+    # --- 何枚かを1枚にまとめる ---
+    def make_sheet(self):
+        paths = [p for p in self.selected_paths() if is_image(p)]
+        if len(paths) < 2:
+            QMessageBox.information(self, "1枚にまとめる",
+                                    "まとめたい写真を2枚以上選んでください（Ctrl を押しながらクリック）。")
+            return
+        try:
+            dlg = SheetDialog(self, paths)
+        except Exception as e:
+            QMessageBox.warning(self, "1枚にまとめる", str(e))
+            return
+        dlg.exec()
+
     # --- つむぎ窓と連携 ---
     def send_to_tsumugi(self):
         sel = self.selected_paths()
@@ -4851,7 +5367,8 @@ class MainWindow(QMainWindow):
         self._hover_cancel()
         m = QMenu(self)
         for a in (self.a_view, self.a_slide, self.a_compare, None, self.a_fav, None, self.a_rotr,
-                  self.a_rotl, None, self.a_tilt, self.a_export, self.a_tsumugi, None, self.a_rename, self.a_copy,
+                  self.a_rotl, None, self.a_tilt, self.a_sheet, self.a_export, self.a_tsumugi, None,
+                  self.a_rename, self.a_copy,
                   self.a_move, self.a_trash):
             m.addSeparator() if a is None else m.addAction(a)
         m.exec(self.list.viewport().mapToGlobal(pos))
@@ -4977,6 +5494,7 @@ class MainWindow(QMainWindow):
             "  Ctrl+Shift+F … 似た写真・重複写真を探す\n"
             "  Ctrl+K … 2枚並べて見比べる（1枚だけ選んだときは次の写真と）\n"
             "  Ctrl+T … ミニチュア風に加工（チルトシフト）。大きく表示の画面では T\n"
+            "  Ctrl+Shift+P … 選んだ写真を1枚にまとめる（L判・2L判・はがき・A4）\n"
             "  右クリック → つむぎ窓で動画にする … 選んだ写真をつむぎ窓に渡す\n"
             "  マウスを乗せる … サムネイルが大きくなる（表示メニューで切替）\n\n"
             "【大きく表示の画面】\n"
@@ -5028,6 +5546,8 @@ class MainWindow(QMainWindow):
             self.load_folder(self.start_location())
 
     def closeEvent(self, e):
+        if META:
+            META.flush()
         self.settings.setValue("geometry", self.saveGeometry())
         self.settings.setValue("splitter", self.splitter.saveState())
         self.pool.clear()
