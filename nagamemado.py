@@ -64,7 +64,7 @@ except Exception:  # Pillow が無くても動くようにする
 
 APP_NAME = "ながめ窓"
 APP_ID = "nagamemado"
-VERSION = "0.6.1"
+VERSION = "0.7.0"
 
 PATH_ROLE = Qt.UserRole + 1
 SIZE_ROLE = Qt.UserRole + 2
@@ -1056,6 +1056,88 @@ def export_clean(src, dest, mode="gps", max_side=0):
 
 
 # ----------------------------------------------------------------------
+# チルトシフト（ミニチュア風）加工
+# ----------------------------------------------------------------------
+TILT_DEFAULTS = {"cx": 0.5, "cy": 0.62, "angle": 0, "band": 14, "trans": 22, "blur": 55,
+                 "sat": 145, "con": 115, "bri": 103}
+
+
+def open_for_edit(path):
+    """加工用に写真を開く（向きを直した RGB の Pillow 画像）"""
+    from PIL import ImageOps
+    if os.path.splitext(path)[1].lower() not in HEIF_EXTS:
+        try:
+            with Image.open(path) as im:
+                im.load()
+                icc = im.info.get("icc_profile")
+                exif = im.getexif()
+                out = ImageOps.exif_transpose(im).convert("RGB")
+            return out, icc, exif
+        except Exception:
+            pass
+    img, _err = load_image(path)       # HEIC など Pillow で開けないもの
+    if img.isNull():
+        return None, None, None
+    q = img.convertToFormat(QImage.Format_RGB888)
+    out = Image.frombytes("RGB", (q.width(), q.height()), bytes(q.constBits()),
+                          "raw", "RGB", q.bytesPerLine())
+    return out, None, None
+
+
+def _band_mask(w, h, cx, cy, angle, half, trans):
+    """ピントの帯の外ほど白くなる（＝ぼける）マスク。小さく作って大きくする"""
+    k = min(1.0, 900 / max(w, h))
+    sw, sh = max(1, int(w * k)), max(1, int(h * k))
+    half_s, trans_s = half * k, max(1.0, trans * k)
+    d = int(math.hypot(sw, sh)) + 4
+    n = 2 * d
+    vals = bytes(0 if abs(i - d) <= half_s else min(255, int(255 * (abs(i - d) - half_s) / trans_s))
+                 for i in range(n))
+    m = Image.frombytes("L", (1, n), vals).resize((n, n))
+    m = m.rotate(angle, resample=Image.Resampling.BILINEAR, center=(d, d), fillcolor=255)
+    left, top = int(d - cx * sw), int(d - cy * sh)
+    m = m.crop((left, top, left + sw, top + sh))
+    return m.resize((w, h), Image.Resampling.BILINEAR) if k < 1.0 else m
+
+
+def _blur(img, r):
+    """強いぼかしは小さくしてからかけて速くする"""
+    from PIL import ImageFilter
+    if r <= 0.5:
+        return img
+    if r > 8:
+        w, h = img.size
+        small = img.resize((max(1, w // 4), max(1, h // 4)), Image.Resampling.BILINEAR)
+        small = small.filter(ImageFilter.GaussianBlur(r / 4))
+        return small.resize((w, h), Image.Resampling.BILINEAR)
+    return img.filter(ImageFilter.GaussianBlur(r))
+
+
+def tilt_shift(img, prm):
+    """チルトシフト加工。prm は TILT_DEFAULTS と同じ形（帯・広がり・ぼかしは % で指定）"""
+    from PIL import ImageEnhance
+    w, h = img.size
+    out = img
+    if prm["sat"] != 100:
+        out = ImageEnhance.Color(out).enhance(prm["sat"] / 100)
+    if prm["con"] != 100:
+        out = ImageEnhance.Contrast(out).enhance(prm["con"] / 100)
+    if prm["bri"] != 100:
+        out = ImageEnhance.Brightness(out).enhance(prm["bri"] / 100)
+    long_side = max(w, h)
+    half = prm["band"] / 100 * h / 2
+    trans = max(1.0, prm["trans"] / 100 * h)
+    r = prm["blur"] / 100 * long_side * 0.012
+    if r <= 0.5:
+        return out
+    weak, strong = _blur(out, r * 0.45), _blur(out, r)
+    m1 = _band_mask(w, h, prm["cx"], prm["cy"], prm["angle"], half, trans)
+    m2 = _band_mask(w, h, prm["cx"], prm["cy"], prm["angle"], half + trans * 0.5, trans)
+    blurred = Image.composite(strong, weak, m2)      # 帯から離れるほど強くぼかす
+    return Image.composite(blurred, out, m1)
+
+
+# ----------------------------------------------------------------------
 # 似た写真を探す：見た目の指紋（dHash）
 # ----------------------------------------------------------------------
 def dhash(img):
@@ -1422,6 +1504,9 @@ class ViewerWindow(QMainWindow):
                                 theme_icon(["dialog-information"], S.SP_MessageBoxInformation), True)
         self.a_trash = self._act("ゴミ箱へ", ["Delete"], self.trash_current,
                                  theme_icon(["user-trash"], S.SP_TrashIcon))
+        self.a_tilt = self._act("ミニチュア風", ["T", "Ctrl+T"], self.tilt_current,
+                                theme_icon(["applications-graphics", "image-x-generic"],
+                                           S.SP_FileDialogContentsView))
         self.a_fav = self._act("お気に入り", ["*", "Ctrl+D"], self.toggle_favorite,
                                theme_icon(["starred", "emblem-favorite", "bookmark-new"],
                                           S.SP_DialogYesButton), True)
@@ -1429,7 +1514,7 @@ class ViewerWindow(QMainWindow):
 
         for a in (self.a_prev, self.a_next, None, self.a_zout, self.a_zin, self.a_fit,
                   self.a_1x, None, self.a_rl, self.a_rr, self.a_saverot, None, self.a_slide, self.a_full,
-                  self.a_info, None, self.a_fav, self.a_trash):
+                  self.a_info, None, self.a_tilt, self.a_fav, self.a_trash):
             if a is None:
                 tb.addSeparator()
             else:
@@ -1607,6 +1692,13 @@ class ViewerWindow(QMainWindow):
             self.movie.stop()
             self.movie.deleteLater()
             self.movie = None
+
+    def tilt_current(self):
+        if 0 <= self.index < len(self.paths) and is_image(self.paths[self.index]):
+            self.stop_slideshow(True)
+            main = next((w for w in QApplication.topLevelWidgets() if isinstance(w, MainWindow)), None)
+            if main is not None:
+                main.tilt_selected(self.paths[self.index])
 
     # --- お気に入り ---
     def toggle_favorite(self):
@@ -3013,6 +3105,219 @@ def find_tsumugi():
 
 
 # ----------------------------------------------------------------------
+# チルトシフト（ミニチュア風）加工の窓
+# ----------------------------------------------------------------------
+class TiltPreview(QLabel):
+    """プレビュー。クリック・ドラッグした所にピントを合わせる"""
+    picked = Signal(float, float)
+
+    def __init__(self):
+        super().__init__()
+        self.setAlignment(Qt.AlignCenter)
+        self.setMinimumSize(500, 380)
+        self.setStyleSheet("QLabel{background:#202020}")
+        self.setCursor(Qt.CrossCursor)
+        self.img_rect = QRect()
+
+    def set_image(self, pm):
+        k = min(self.width() / pm.width(), self.height() / pm.height())
+        shown = pm.scaled(int(pm.width() * k), int(pm.height() * k), Qt.KeepAspectRatio,
+                          Qt.SmoothTransformation)
+        self.img_rect = QRect(0, 0, shown.width(), shown.height())
+        self.img_rect.moveCenter(self.rect().center())
+        self.setPixmap(shown)
+
+    def _emit(self, pos):
+        r = self.img_rect
+        if r.width() and r.height():
+            x = min(1.0, max(0.0, (pos.x() - r.left()) / r.width()))
+            y = min(1.0, max(0.0, (pos.y() - r.top()) / r.height()))
+            self.picked.emit(x, y)
+
+    def mousePressEvent(self, e):
+        self._emit(e.position().toPoint())
+
+    def mouseMoveEvent(self, e):
+        if e.buttons() & Qt.LeftButton:
+            self._emit(e.position().toPoint())
+
+
+class TiltShiftDialog(QDialog):
+    SLIDERS = [  # キー, 見出し, 最小, 最大
+        ("band", "ピントの幅", 2, 60),
+        ("trans", "ぼけ方のなめらかさ", 2, 60),
+        ("blur", "ぼかしの強さ", 0, 100),
+        ("angle", "帯の角度", -90, 90),
+        ("sat", "鮮やかさ", 50, 220),
+        ("con", "コントラスト", 70, 160),
+        ("bri", "明るさ", 70, 140),
+    ]
+
+    def __init__(self, main, path):
+        super().__init__(main)
+        self.main, self.path = main, path
+        self.setWindowTitle(f"ミニチュア風に加工（チルトシフト）：{os.path.basename(path)}")
+        self.resize(1250, 780)
+        self.full, self.icc, self.exif = open_for_edit(path)
+        if self.full is None:
+            raise ValueError("この写真は開けませんでした")
+        w, h = self.full.size
+        k = min(1.0, 1100 / max(w, h))
+        self.small = self.full.resize((max(1, int(w * k)), max(1, int(h * k))), Image.Resampling.LANCZOS)
+        saved = main.settings.value("tilt_params", "")
+        try:
+            self.prm = dict(TILT_DEFAULTS, **json.loads(saved)) if saved else dict(TILT_DEFAULTS)
+        except Exception:
+            self.prm = dict(TILT_DEFAULTS)
+        self._result = None
+
+        lay = QHBoxLayout(self)
+        left = QVBoxLayout()
+        self.preview = TiltPreview()
+        self.preview.picked.connect(self._on_pick)
+        left.addWidget(self.preview, 1)
+        tip = QLabel("写真をクリック（ドラッグ）すると、そこにピントが合います")
+        tip.setStyleSheet("color:gray")
+        left.addWidget(tip)
+        lay.addLayout(left, 1)
+
+        right = QVBoxLayout()
+        self.sliders = {}
+        for key, label, lo, hi in self.SLIDERS:
+            row = QHBoxLayout()
+            name = QLabel(label)
+            name.setMinimumWidth(130)
+            row.addWidget(name)
+            sl = QSlider(Qt.Horizontal)
+            sl.setRange(lo, hi)
+            sl.setValue(int(self.prm[key]))
+            sl.setMinimumWidth(180)
+            val = QLabel()
+            val.setMinimumWidth(48)
+            sl.valueChanged.connect(lambda v, k=key, lab=val: self._on_slider(k, v, lab))
+            self._set_val_label(key, sl.value(), val)
+            row.addWidget(sl, 1)
+            row.addWidget(val)
+            right.addLayout(row)
+            self.sliders[key] = (sl, val)
+        self.show_band = QCheckBox("ピントの範囲を線で表示")
+        self.show_band.setChecked(True)
+        self.show_band.toggled.connect(lambda *_: self._show())
+        right.addWidget(self.show_band)
+        row = QHBoxLayout()
+        self.orig_btn = QPushButton("元の写真（押している間）")
+        self.orig_btn.pressed.connect(lambda: self._show(original=True))
+        self.orig_btn.released.connect(lambda: self._show())
+        row.addWidget(self.orig_btn)
+        reset = QPushButton("おすすめに戻す")
+        reset.clicked.connect(self.reset)
+        row.addWidget(reset)
+        right.addLayout(row)
+        right.addStretch(1)
+        self.save_btn = QPushButton(theme_icon(["document-save"], QStyle.SP_DialogSaveButton),
+                                    "保存（元の写真はそのまま）")
+        self.save_btn.setDefault(True)
+        self.save_btn.clicked.connect(self.save)
+        right.addWidget(self.save_btn)
+        close = QPushButton("閉じる")
+        close.clicked.connect(self.reject)
+        right.addWidget(close)
+        lay.addLayout(right)
+
+        self._timer = QTimer(self, singleShot=True, interval=120, timeout=self._render)
+        QTimer.singleShot(0, self._render)
+
+    def _set_val_label(self, key, v, lab):
+        lab.setText(f"{v}°" if key == "angle" else (f"{v}%" if key in ("sat", "con", "bri") else str(v)))
+
+    def _on_slider(self, key, v, lab):
+        self.prm[key] = v
+        self._set_val_label(key, v, lab)
+        self._timer.start()
+
+    def _on_pick(self, x, y):
+        self.prm["cx"], self.prm["cy"] = x, y
+        self._timer.start()
+
+    def reset(self):
+        self.prm = dict(TILT_DEFAULTS)
+        for key, (sl, lab) in self.sliders.items():
+            sl.blockSignals(True)
+            sl.setValue(int(self.prm[key]))
+            sl.blockSignals(False)
+            self._set_val_label(key, sl.value(), lab)
+        self._render()
+
+    def _render(self):
+        out = tilt_shift(self.small, self.prm)
+        self._result = QPixmap.fromImage(QImage(out.tobytes(), out.width, out.height, out.width * 3,
+                                                QImage.Format_RGB888).copy())
+        self._show()
+
+    def _show(self, original=False):
+        if original:
+            s = self.small
+            pm = QPixmap.fromImage(QImage(s.tobytes(), s.width, s.height, s.width * 3,
+                                          QImage.Format_RGB888).copy())
+            self.preview.set_image(pm)
+            return
+        if self._result is None:
+            return
+        pm = QPixmap(self._result)
+        if self.show_band.isChecked():     # ピントの帯を点線で見せる
+            p = QPainter(pm)
+            p.setRenderHint(QPainter.Antialiasing)
+            w, h = pm.width(), pm.height()
+            cx, cy = self.prm["cx"] * w, self.prm["cy"] * h
+            a = math.radians(-self.prm["angle"])
+            ux, uy = math.cos(a), math.sin(a)        # 帯の向き
+            nx, ny = -uy, ux                          # 帯に直角の向き
+            L = math.hypot(w, h)
+            half = self.prm["band"] / 100 * h / 2
+            for off, style in ((half, Qt.DashLine), (-half, Qt.DashLine)):
+                p.setPen(QPen(QColor(255, 255, 255, 200), 1.5, style))
+                bx, by = cx + nx * off, cy + ny * off
+                p.drawLine(QPointF(bx - ux * L, by - uy * L), QPointF(bx + ux * L, by + uy * L))
+            p.setPen(QPen(QColor(255, 210, 0), 2))
+            p.drawEllipse(QPointF(cx, cy), 6, 6)
+            p.end()
+        self.preview.set_image(pm)
+
+    def resizeEvent(self, e):
+        super().resizeEvent(e)
+        QTimer.singleShot(0, self._show)
+
+    def save(self):
+        base = os.path.splitext(os.path.basename(self.path))[0]
+        target = unique_path(os.path.dirname(self.path), f"{base}_ミニチュア.jpg")
+        QApplication.setOverrideCursor(Qt.WaitCursor)
+        try:
+            out = tilt_shift(self.full, self.prm)
+            kw = {"quality": 93}
+            if self.icc:
+                kw["icc_profile"] = self.icc
+            if self.exif:
+                ex = self.exif
+                for ifd in (0x8769, 0x8825, 0xA005):
+                    try:
+                        ex.get_ifd(ifd)
+                    except Exception:
+                        pass
+                ex[0x0112] = 1      # 向きは直してあるので「そのまま」にする
+                kw["exif"] = ex.tobytes()
+            out.save(target, "JPEG", **kw)
+        except Exception as e:
+            QApplication.restoreOverrideCursor()
+            QMessageBox.warning(self, "保存", f"保存できませんでした：\n{e}")
+            return
+        QApplication.restoreOverrideCursor()
+        self.main.settings.setValue("tilt_params", json.dumps(self.prm))
+        self.main.after_tilt_saved(target)
+        QMessageBox.information(self, "保存", f"「{os.path.basename(target)}」として保存しました。\n"
+                                "元の写真はそのままです。")
+
+
+# ----------------------------------------------------------------------
 # 位置情報を消して書き出す：設定の小窓
 # ----------------------------------------------------------------------
 class ExportDialog(QDialog):
@@ -3667,6 +3972,9 @@ class MainWindow(QMainWindow):
         self.a_compare = act("2枚並べて見比べる", ["Ctrl+K"], self.compare_selected,
                              theme_icon(["view-dual", "view-split-left-right", "object-columns"],
                                         S.SP_FileDialogDetailedView), True)
+        self.a_tilt = act("ミニチュア風に加工（チルトシフト）…", ["Ctrl+T"], self.tilt_selected,
+                          theme_icon(["image-x-generic", "applications-graphics"], S.SP_FileDialogContentsView),
+                          True)
         self.a_tsumugi = act("つむぎ窓で動画にする…", [], self.send_to_tsumugi,
                              theme_icon(["tsumugi-mado", "video-x-generic", "applications-multimedia"],
                                         S.SP_MediaPlay), True)
@@ -3763,6 +4071,7 @@ class MainWindow(QMainWindow):
         m.addAction(self.a_map)
         m.addAction(self.a_similar)
         m.addAction(self.a_compare)
+        m.addAction(self.a_tilt)
         m.addAction(self.a_export)
         m.addSeparator()
         m.addAction(self.a_tsumugi)
@@ -4467,6 +4776,28 @@ class MainWindow(QMainWindow):
         self.compare_win.activateWindow()
         self.compare_win.set_pair(a, b)
 
+    # --- ミニチュア風に加工 ---
+    def tilt_selected(self, path=None):
+        if not path:
+            sel = [p for p in self.selected_paths() if is_image(p)]
+            if not sel:
+                QMessageBox.information(self, "ミニチュア風に加工", "加工する写真を1枚選んでください。")
+                return
+            path = sel[0]
+        if not HAS_PIL:
+            QMessageBox.information(self, "ミニチュア風に加工", "この加工には python3-pil が必要です。")
+            return
+        try:
+            dlg = TiltShiftDialog(self, path)
+        except Exception as e:
+            QMessageBox.warning(self, "ミニチュア風に加工", str(e))
+            return
+        dlg.exec()
+
+    def after_tilt_saved(self, target):
+        if os.path.dirname(target) == self.folder:
+            self.load_folder(self.folder, select=target)
+
     # --- つむぎ窓と連携 ---
     def send_to_tsumugi(self):
         sel = self.selected_paths()
@@ -4520,7 +4851,7 @@ class MainWindow(QMainWindow):
         self._hover_cancel()
         m = QMenu(self)
         for a in (self.a_view, self.a_slide, self.a_compare, None, self.a_fav, None, self.a_rotr,
-                  self.a_rotl, None, self.a_export, self.a_tsumugi, None, self.a_rename, self.a_copy,
+                  self.a_rotl, None, self.a_tilt, self.a_export, self.a_tsumugi, None, self.a_rename, self.a_copy,
                   self.a_move, self.a_trash):
             m.addSeparator() if a is None else m.addAction(a)
         m.exec(self.list.viewport().mapToGlobal(pos))
@@ -4645,6 +4976,7 @@ class MainWindow(QMainWindow):
             "  Ctrl+E … 位置情報を消して書き出す（SNS・メール用のコピーを作る）\n"
             "  Ctrl+Shift+F … 似た写真・重複写真を探す\n"
             "  Ctrl+K … 2枚並べて見比べる（1枚だけ選んだときは次の写真と）\n"
+            "  Ctrl+T … ミニチュア風に加工（チルトシフト）。大きく表示の画面では T\n"
             "  右クリック → つむぎ窓で動画にする … 選んだ写真をつむぎ窓に渡す\n"
             "  マウスを乗せる … サムネイルが大きくなる（表示メニューで切替）\n\n"
             "【大きく表示の画面】\n"

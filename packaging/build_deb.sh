@@ -47,6 +47,7 @@ Description: Photo viewer for Ubuntu with thumbnails, map and slideshow
   - Slideshow, favorites, sorting by date taken with monthly headers
   - Playing videos from smartphones (MP4 and others)
   - Comparing two photos side by side with linked zoom
+  - Tilt-shift (miniature) effect, saved as a new file
   - Finding similar or duplicate photos
   - Exporting copies without location data for sharing
   - Sending photos to TsumugiMado to make a slideshow video
