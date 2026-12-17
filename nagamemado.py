@@ -30,7 +30,7 @@ from collections import OrderedDict
 from PySide6.QtCore import (
     Qt, QObject, QRunnable, QThreadPool, Signal, QSize, QSettings, QTimer,
     QDir, QFile, QStandardPaths, QUrl, QRectF, QRect, QPoint,
-    QPropertyAnimation, QEasingCurve, QEvent, QPointF, QSizeF,
+    QPropertyAnimation, QEasingCurve, QEvent, QPointF, QSizeF, QProcess,
 )
 from PySide6.QtGui import (
     QImageReader, QImage, QPixmap, QIcon, QStandardItemModel, QStandardItem,
@@ -48,6 +48,7 @@ from PySide6.QtWidgets import (
     QFileDialog, QAbstractItemView, QStyle, QToolButton, QFrame, QSizePolicy,
     QCheckBox, QStyledItemDelegate, QMenu, QDialog, QRadioButton, QDialogButtonBox,
     QPushButton, QProgressBar, QScrollArea, QListWidget, QListWidgetItem, QGroupBox,
+    QProgressDialog,
 )
 
 try:   # 動画の再生（python3-pyside6.qtmultimedia が無くても他は動く）
@@ -65,7 +66,7 @@ except Exception:  # Pillow が無くても動くようにする
 
 APP_NAME = "ながめ窓"
 APP_ID = "nagamemado"
-VERSION = "0.8.0"
+VERSION = "0.9.0"
 
 PATH_ROLE = Qt.UserRole + 1
 SIZE_ROLE = Qt.UserRole + 2
@@ -1234,6 +1235,100 @@ def tilt_shift(img, prm):
     return Image.composite(blurred, out, m1)
 
 
+# 動画のミニチュア風：コマを減らすとストップモーションアニメのようになる
+VIDEO_FPS_MODES = [("ストップモーション（1秒に12コマ）", 12), ("カクカク（1秒に8コマ）", 8),
+                   ("もっとカクカク（1秒に5コマ）", 5), ("なめらか（1秒に30コマ）", 30)]
+VIDEO_SIZES = [("フルHD（横1920）", 1920), ("HD（横1280・速い）", 1280), ("元の大きさのまま", 0)]
+VIDEO_TILT_DEFAULTS = {"speed": 3.0, "fps": 12, "size": 1920, "audio": False}
+
+
+def video_has_audio(path):
+    if not FFPROBE:
+        return False
+    try:
+        r = subprocess.run([FFPROBE, "-v", "error", "-select_streams", "a",
+                            "-show_entries", "stream=index", "-of", "csv=p=0", path],
+                           capture_output=True, timeout=20)
+        return bool(r.stdout.strip())
+    except Exception:
+        return False
+
+
+def video_frame_at(path, t, size):
+    """動画の t 秒目のコマを Pillow の画像で取り出す（向きは直してある）"""
+    if not FFMPEG:
+        return None
+    try:
+        r = subprocess.run(
+            [FFMPEG, "-v", "error", "-ss", f"{max(0.0, t):.3f}", "-i", path, "-frames:v", "1",
+             "-vf", f"scale={size}:{size}:force_original_aspect_ratio=decrease",
+             "-f", "image2pipe", "-vcodec", "png", "-"],
+            capture_output=True, timeout=30)
+        if r.stdout:
+            import io
+            with Image.open(io.BytesIO(r.stdout)) as im:
+                return im.convert("RGB")
+    except Exception:
+        pass
+    return None
+
+
+def _even(v):
+    return max(2, int(round(v / 2)) * 2)
+
+
+def video_tilt_args(path, out, prm, opt, w, h, start, end, tmpdir, with_audio):
+    """動画をミニチュア風にする ffmpeg の引数と、仕上がりの長さ（秒）を作る。
+    w, h は向きを直したあとの大きさ。ぼかしの帯は写真と同じ計算で作ったマスク画像を使う"""
+    k = 1.0
+    if opt["size"] and max(w, h) > opt["size"]:
+        k = opt["size"] / max(w, h)
+    ow, oh = _even(w * k), _even(h * k)
+    half = prm["band"] / 100 * oh / 2
+    trans = max(1.0, prm["trans"] / 100 * oh)
+    r = prm["blur"] / 100 * max(ow, oh) * 0.012
+    speed = max(1.0, float(opt["speed"]))
+    fps = int(opt["fps"])
+
+    chain = [f"setpts=(PTS-STARTPTS)/{speed:g}", f"fps={fps}", f"scale={ow}:{oh}", "setsar=1"]
+    eq = []
+    if prm["sat"] != 100:
+        eq.append(f"saturation={prm['sat'] / 100:.3f}")
+    if prm["con"] != 100:
+        eq.append(f"contrast={prm['con'] / 100:.3f}")
+    if eq:
+        chain.append("eq=" + ":".join(eq))
+    chain.append("format=gbrp")
+    if prm["bri"] != 100:
+        b = prm["bri"] / 100
+        chain.append(f"colorchannelmixer=rr={b:.3f}:gg={b:.3f}:bb={b:.3f}")
+
+    args = ["-hide_banner", "-v", "error", "-nostats", "-progress", "pipe:1", "-y",
+            "-ss", f"{start:.3f}", "-t", f"{max(0.1, end - start):.3f}", "-i", path]
+    if r > 0.5:
+        m1 = os.path.join(tmpdir, "mask1.png")
+        m2 = os.path.join(tmpdir, "mask2.png")
+        _band_mask(ow, oh, prm["cx"], prm["cy"], prm["angle"], half, trans).save(m1)
+        _band_mask(ow, oh, prm["cx"], prm["cy"], prm["angle"], half + trans * 0.5, trans).save(m2)
+        args += ["-i", m1, "-i", m2]
+        fg = (f"[0:v]{','.join(chain)},split=3[o][a][b];"
+              f"[a]gblur=sigma={r * 0.45:.2f}[w];[b]gblur=sigma={r:.2f}[s];"
+              f"[1:v]format=gbrp[m1];[2:v]format=gbrp[m2];"
+              f"[w][s][m2]maskedmerge[bl];[o][bl][m1]maskedmerge,format=yuv420p[v]")
+    else:
+        fg = f"[0:v]{','.join(chain)},format=yuv420p[v]"
+    maps = ["-map", "[v]"]
+    if with_audio:
+        fg += f";[0:a]asetpts=PTS-STARTPTS" + (f",atempo={speed:g}" if speed > 1 else "") + "[au]"
+        maps += ["-map", "[au]", "-c:a", "aac", "-b:a", "128k"]
+    else:
+        maps += ["-an"]
+    args += ["-filter_complex", fg] + maps + [
+        "-c:v", "libx264", "-preset", "veryfast", "-crf", "20", "-pix_fmt", "yuv420p",
+        "-map_metadata", "0", "-movflags", "+faststart", out]
+    return args, (end - start) / speed
+
+
 # ----------------------------------------------------------------------
 # 似た写真を探す：見た目の指紋（dHash）
 # ----------------------------------------------------------------------
@@ -1791,8 +1886,10 @@ class ViewerWindow(QMainWindow):
             self.movie = None
 
     def tilt_current(self):
-        if 0 <= self.index < len(self.paths) and is_image(self.paths[self.index]):
+        if 0 <= self.index < len(self.paths) and is_media(self.paths[self.index]):
             self.stop_slideshow(True)
+            if self.player is not None:
+                self.player.pause()
             main = next((w for w in QApplication.topLevelWidgets() if isinstance(w, MainWindow)), None)
             if main is not None:
                 main.tilt_selected(self.paths[self.index])
@@ -3333,12 +3430,7 @@ class TiltShiftDialog(QDialog):
         self.main, self.path = main, path
         self.setWindowTitle(f"ミニチュア風に加工（チルトシフト）：{os.path.basename(path)}")
         self.resize(1250, 780)
-        self.full, self.icc, self.exif = open_for_edit(path)
-        if self.full is None:
-            raise ValueError("この写真は開けませんでした")
-        w, h = self.full.size
-        k = min(1.0, 1100 / max(w, h))
-        self.small = self.full.resize((max(1, int(w * k)), max(1, int(h * k))), Image.Resampling.LANCZOS)
+        self._open_source(path)
         saved = main.settings.value("tilt_params", "")
         try:
             self.prm = dict(TILT_DEFAULTS, **json.loads(saved)) if saved else dict(TILT_DEFAULTS)
@@ -3351,7 +3443,7 @@ class TiltShiftDialog(QDialog):
         self.preview = TiltPreview()
         self.preview.picked.connect(self._on_pick)
         left.addWidget(self.preview, 1)
-        tip = QLabel("写真をクリック（ドラッグ）すると、そこにピントが合います")
+        tip = QLabel(f"{self.WHAT}をクリック（ドラッグ）すると、そこにピントが合います")
         tip.setStyleSheet("color:gray")
         left.addWidget(tip)
         lay.addLayout(left, 1)
@@ -3380,7 +3472,7 @@ class TiltShiftDialog(QDialog):
         self.show_band.toggled.connect(lambda *_: self._show())
         right.addWidget(self.show_band)
         row = QHBoxLayout()
-        self.orig_btn = QPushButton("元の写真（押している間）")
+        self.orig_btn = QPushButton(f"元の{self.WHAT}（押している間）")
         self.orig_btn.pressed.connect(lambda: self._show(original=True))
         self.orig_btn.released.connect(lambda: self._show())
         row.addWidget(self.orig_btn)
@@ -3388,9 +3480,10 @@ class TiltShiftDialog(QDialog):
         reset.clicked.connect(self.reset)
         row.addWidget(reset)
         right.addLayout(row)
+        self._add_extra(right)
         right.addStretch(1)
         self.save_btn = QPushButton(theme_icon(["document-save"], QStyle.SP_DialogSaveButton),
-                                    "保存（元の写真はそのまま）")
+                                    f"保存（元の{self.WHAT}はそのまま）")
         self.save_btn.setDefault(True)
         self.save_btn.clicked.connect(self.save)
         right.addWidget(self.save_btn)
@@ -3401,6 +3494,19 @@ class TiltShiftDialog(QDialog):
 
         self._timer = QTimer(self, singleShot=True, interval=120, timeout=self._render)
         QTimer.singleShot(0, self._render)
+
+    WHAT = "写真"
+
+    def _open_source(self, path):
+        self.full, self.icc, self.exif = open_for_edit(path)
+        if self.full is None:
+            raise ValueError("この写真は開けませんでした")
+        w, h = self.full.size
+        k = min(1.0, 1100 / max(w, h))
+        self.small = self.full.resize((max(1, int(w * k)), max(1, int(h * k))), Image.Resampling.LANCZOS)
+
+    def _add_extra(self, lay):
+        pass
 
     def _set_val_label(self, key, v, lab):
         lab.setText(f"{v}°" if key == "angle" else (f"{v}%" if key in ("sat", "con", "bri") else str(v)))
@@ -3490,6 +3596,237 @@ class TiltShiftDialog(QDialog):
         self.main.after_tilt_saved(target)
         QMessageBox.information(self, "保存", f"「{os.path.basename(target)}」として保存しました。\n"
                                 "元の写真はそのままです。")
+
+
+class VideoTiltDialog(TiltShiftDialog):
+    """動画のミニチュア風。速くしてコマを減らすと、ストップモーションアニメのようになる"""
+    WHAT = "動画"
+
+    def _open_source(self, path):
+        meta = video_meta(path)
+        self.duration = float(meta.get("duration") or 0)
+        self.pos = min(1.0, self.duration * 0.1)
+        self.start, self.end = 0.0, self.duration
+        self.icc = self.exif = None
+        self.small = video_frame_at(path, self.pos, 1100)
+        if self.small is None:
+            raise ValueError("この動画は開けませんでした")
+        self.full = self.small
+        self.vw = meta.get("width") or self.small.width
+        self.vh = meta.get("height") or self.small.height
+        self.has_audio = video_has_audio(path)
+        saved = self.main.settings.value("tilt_video", "")
+        try:
+            self.vopt = dict(VIDEO_TILT_DEFAULTS, **json.loads(saved)) if saved else dict(VIDEO_TILT_DEFAULTS)
+        except Exception:
+            self.vopt = dict(VIDEO_TILT_DEFAULTS)
+        self._frame_timer = QTimer(self, singleShot=True, interval=150, timeout=self._load_frame)
+        self.proc = None
+
+    def _add_extra(self, lay):
+        box = QGroupBox("動画")
+        v = QVBoxLayout(box)
+        # 見るコマの位置と、使う所（はじめ・おわり）
+        row = QHBoxLayout()
+        row.addWidget(QLabel("見る所"))
+        self.pos_slider = QSlider(Qt.Horizontal)
+        self.pos_slider.setRange(0, 1000)
+        if self.duration:
+            self.pos_slider.setValue(int(self.pos / self.duration * 1000))
+        self.pos_slider.valueChanged.connect(self._on_pos)
+        row.addWidget(self.pos_slider, 1)
+        self.pos_label = QLabel()
+        self.pos_label.setMinimumWidth(48)
+        row.addWidget(self.pos_label)
+        v.addLayout(row)
+        row = QHBoxLayout()
+        b1 = QPushButton("ここから使う")
+        b1.clicked.connect(self._set_start)
+        b2 = QPushButton("ここまで使う")
+        b2.clicked.connect(self._set_end)
+        b3 = QPushButton("全部使う")
+        b3.clicked.connect(self._use_all)
+        for b in (b1, b2, b3):
+            row.addWidget(b)
+        v.addLayout(row)
+        self.range_label = QLabel()
+        self.range_label.setWordWrap(True)
+        v.addWidget(self.range_label)
+        # 速さ
+        row = QHBoxLayout()
+        name = QLabel("速さ")
+        name.setMinimumWidth(60)
+        row.addWidget(name)
+        self.speed_slider = QSlider(Qt.Horizontal)
+        self.speed_slider.setRange(2, 16)          # 0.5 倍きざみで 1〜8 倍
+        self.speed_slider.setValue(int(round(float(self.vopt["speed"]) * 2)))
+        self.speed_slider.valueChanged.connect(self._on_speed)
+        row.addWidget(self.speed_slider, 1)
+        self.speed_label = QLabel()
+        self.speed_label.setMinimumWidth(48)
+        row.addWidget(self.speed_label)
+        v.addLayout(row)
+        # コマの数
+        row = QHBoxLayout()
+        name = QLabel("動き方")
+        name.setMinimumWidth(60)
+        row.addWidget(name)
+        self.fps_combo = QComboBox()
+        for label, fps in VIDEO_FPS_MODES:
+            self.fps_combo.addItem(label, fps)
+        i = self.fps_combo.findData(int(self.vopt["fps"]))
+        self.fps_combo.setCurrentIndex(max(0, i))
+        self.fps_combo.currentIndexChanged.connect(lambda *_: self._update_range())
+        row.addWidget(self.fps_combo, 1)
+        v.addLayout(row)
+        # 大きさ
+        row = QHBoxLayout()
+        name = QLabel("大きさ")
+        name.setMinimumWidth(60)
+        row.addWidget(name)
+        self.size_combo = QComboBox()
+        for label, size in VIDEO_SIZES:
+            self.size_combo.addItem(label, size)
+        i = self.size_combo.findData(int(self.vopt["size"]))
+        self.size_combo.setCurrentIndex(max(0, i))
+        row.addWidget(self.size_combo, 1)
+        v.addLayout(row)
+        self.audio_check = QCheckBox("音も入れる（速さに合わせて早口になります）")
+        self.audio_check.setChecked(bool(self.vopt["audio"]) and self.has_audio)
+        self.audio_check.setEnabled(self.has_audio)
+        if not self.has_audio:
+            self.audio_check.setText("音も入れる（この動画には音がありません）")
+        v.addWidget(self.audio_check)
+        tip = QLabel("コツ：高い所から見下ろして、動かさずに撮った動画がよく合います。"
+                     "3倍くらいの速さで、人や車がおもちゃのように動きます。")
+        tip.setWordWrap(True)
+        tip.setStyleSheet("color:gray")
+        v.addWidget(tip)
+        lay.addWidget(box)
+        self._on_speed(self.speed_slider.value())
+        self._update_pos_label()
+
+    # --- 位置・範囲 ---
+    def _on_pos(self, v):
+        self.pos = self.duration * v / 1000
+        self._update_pos_label()
+        self._frame_timer.start()
+
+    def _update_pos_label(self):
+        self.pos_label.setText(fmt_duration(self.pos))
+
+    def _load_frame(self):
+        img = video_frame_at(self.path, min(self.pos, max(0.0, self.duration - 0.05)), 1100)
+        if img is not None:
+            self.small = self.full = img
+            self._render()
+
+    def _set_start(self):
+        self.start = min(self.pos, max(0.0, self.end - 0.5))
+        self._update_range()
+
+    def _set_end(self):
+        self.end = max(self.pos, min(self.duration, self.start + 0.5))
+        self._update_range()
+
+    def _use_all(self):
+        self.start, self.end = 0.0, self.duration
+        self._update_range()
+
+    def _on_speed(self, v):
+        self.speed_label.setText(f"{v / 2:g}倍")
+        self._update_range()
+
+    def _update_range(self):
+        speed = self.speed_slider.value() / 2
+        used = max(0.0, self.end - self.start)
+        out = used / speed
+        self.range_label.setText(f"使う所：{fmt_duration(self.start)}〜{fmt_duration(self.end)}"
+                                 f"（{used:.0f}秒）→ 仕上がり 約{out:.0f}秒")
+
+    def _options(self):
+        return {"speed": self.speed_slider.value() / 2, "fps": self.fps_combo.currentData(),
+                "size": self.size_combo.currentData(), "audio": self.audio_check.isChecked()}
+
+    # --- 保存（ffmpeg で書き出す） ---
+    def save(self):
+        if self.proc is not None:
+            return
+        import tempfile
+        opt = self._options()
+        base = os.path.splitext(os.path.basename(self.path))[0]
+        self.target = unique_path(os.path.dirname(self.path), f"{base}_ミニチュア.mp4")
+        self.tmpdir = tempfile.mkdtemp(prefix="nagamemado-")
+        try:
+            args, self.out_len = video_tilt_args(
+                self.path, self.target, self.prm, opt, self.vw, self.vh, self.start, self.end,
+                self.tmpdir, opt["audio"] and self.has_audio)
+        except Exception as e:
+            shutil.rmtree(self.tmpdir, ignore_errors=True)
+            QMessageBox.warning(self, "保存", f"準備できませんでした：\n{e}")
+            return
+        self.main.settings.setValue("tilt_params", json.dumps(self.prm))
+        self.main.settings.setValue("tilt_video", json.dumps(opt))
+        self.progress = QProgressDialog("ミニチュア風の動画を作っています…", "やめる", 0, 1000, self)
+        self.progress.setWindowTitle("動画を保存")
+        self.progress.setWindowModality(Qt.WindowModal)
+        self.progress.setMinimumDuration(0)
+        self.progress.setValue(0)
+        self.progress.canceled.connect(self._cancel)
+        self._err = b""
+        self._cancelled = False
+        self._buf = b""
+        self.proc = QProcess(self)
+        self.proc.readyReadStandardOutput.connect(self._on_out)
+        self.proc.readyReadStandardError.connect(
+            lambda: setattr(self, "_err", (self._err + bytes(self.proc.readAllStandardError()))[-4000:]))
+        self.proc.finished.connect(self._on_finished)
+        self.save_btn.setEnabled(False)
+        self.proc.start(FFMPEG, args)
+
+    def _on_out(self):
+        self._buf += bytes(self.proc.readAllStandardOutput())
+        *lines, self._buf = self._buf.split(b"\n")
+        for ln in lines:
+            if ln.startswith(b"out_time_us=") or ln.startswith(b"out_time_ms="):
+                try:
+                    t = int(ln.split(b"=", 1)[1]) / 1e6
+                except ValueError:
+                    continue
+                if self.out_len > 0:
+                    self.progress.setValue(min(999, int(t / self.out_len * 1000)))
+
+    def _cancel(self):
+        if self.proc is not None:
+            self._cancelled = True
+            self.proc.kill()
+
+    def _on_finished(self, code, _status):
+        self.proc = None
+        self.save_btn.setEnabled(True)
+        shutil.rmtree(self.tmpdir, ignore_errors=True)
+        self.progress.canceled.disconnect(self._cancel)
+        self.progress.close()
+        ok = code == 0 and not self._cancelled and os.path.exists(self.target) \
+            and os.path.getsize(self.target) > 0
+        if not ok:
+            try:
+                os.remove(self.target)
+            except OSError:
+                pass
+            if not self._cancelled:
+                msg = self._err.decode("utf-8", "ignore").strip()[-600:]
+                QMessageBox.warning(self, "保存", f"動画を作れませんでした。\n\n{msg}")
+            return
+        self.main.after_tilt_saved(self.target)
+        QMessageBox.information(self, "保存", f"「{os.path.basename(self.target)}」として保存しました。\n"
+                                "元の動画はそのままです。")
+
+    def reject(self):
+        if self.proc is not None:
+            self._cancel()
+            self.proc.waitForFinished(3000)
+        super().reject()
 
 
 # ----------------------------------------------------------------------
@@ -5281,16 +5618,20 @@ class MainWindow(QMainWindow):
     # --- ミニチュア風に加工 ---
     def tilt_selected(self, path=None):
         if not path:
-            sel = [p for p in self.selected_paths() if is_image(p)]
+            sel = [p for p in self.selected_paths() if is_media(p)]
             if not sel:
-                QMessageBox.information(self, "ミニチュア風に加工", "加工する写真を1枚選んでください。")
+                QMessageBox.information(self, "ミニチュア風に加工", "加工する写真か動画を1つ選んでください。")
                 return
             path = sel[0]
         if not HAS_PIL:
             QMessageBox.information(self, "ミニチュア風に加工", "この加工には python3-pil が必要です。")
             return
+        if is_video(path) and not FFMPEG:
+            QMessageBox.information(self, "ミニチュア風に加工", "動画の加工には ffmpeg が必要です。\n"
+                                    "端末で  sudo apt install ffmpeg  と打って入れてください。")
+            return
         try:
-            dlg = TiltShiftDialog(self, path)
+            dlg = (VideoTiltDialog if is_video(path) else TiltShiftDialog)(self, path)
         except Exception as e:
             QMessageBox.warning(self, "ミニチュア風に加工", str(e))
             return
